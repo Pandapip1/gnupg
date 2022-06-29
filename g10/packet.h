@@ -743,6 +743,7 @@ struct parse_packet_ctx_s
   int only_fookey_enc;  /* Stop if the packet is not {sym,pub}key_enc. */
   unsigned int n_parsed_packets;	/* Number of parsed packets.  */
   int last_ctb;      /* The last CTB read.  */
+  int sigs_only;     /* Only accept detached signature packets */
 };
 typedef struct parse_packet_ctx_s *parse_packet_ctx_t;
 
@@ -755,6 +756,7 @@ typedef struct parse_packet_ctx_s *parse_packet_ctx_t;
     (a)->only_fookey_enc = 0;       \
     (a)->n_parsed_packets = 0;      \
     (a)->last_ctb = 1;              \
+    (a)->sigs_only = 0;             \
   } while (0)
 
 #define deinit_parse_packet(a) do { \
