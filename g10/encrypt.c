@@ -409,6 +409,11 @@ use_aead (pk_list_t pk_list, int algo)
         }
       return opt.compliance == CO_FIPS? AEAD_ALGO_GCM : AEAD_ALGO_OCB;
     }
+  if (opt.compliance != CO_GNUPG)
+    {
+      /* the "AEAD: OCB" feature is LibrePGP only */
+      return 0;
+    }
 
   /* AEAD does only work with 128 bit cipher blocklength.  */
   if (!can_use)
