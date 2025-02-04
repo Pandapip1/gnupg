@@ -3171,15 +3171,15 @@ options.
 @opindex gnupg
 Use standard GnuPG behavior. This is now LibrePGP behavior, which is a
 different draft protocol that overlaps in some cases with
-OpenPGP. This is the default option, so it is not generally needed,
-but it may be useful to override a different compliance option in the
-gpg.conf file.
+OpenPGP.
 
 @item --openpgp
 @opindex openpgp
 Set all packet, cipher and digest options to OpenPGP compatible
 (RFC-9580) behavior.  Note that not all of RFC-9580 is implemented by
-GnuPG.
+GnuPG. This is the default option, so it is not generally needed,
+but it may be useful to override a different compliance option in the
+gpg.conf file.
 
 @item --rfc4880
 @opindex rfc4880

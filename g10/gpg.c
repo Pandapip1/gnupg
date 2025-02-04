@@ -2594,7 +2594,7 @@ main (int argc, char **argv)
     opt.emit_version = 0;
     opt.weak_digests = NULL;
     opt.with_subkey_fingerprint = 1;
-    set_compliance_option (oGnuPG);
+    set_compliance_option (oOpenPGP);
 
     /* Check special options given on the command line.  */
     orig_argc = argc;

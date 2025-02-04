@@ -88,7 +88,7 @@
  (lambda (source)
    (tr:do
     (tr:open source)
-    (tr:gpgstatus "" `(--yes -e
+    (tr:gpgstatus "" `(--yes -e --compliance=gnupg
                        -r ,"patrice.lumumba"
                        -r ,"mahsa.amini"))
     (tr:call-with-content
