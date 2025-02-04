@@ -3177,18 +3177,15 @@ gpg.conf file.
 
 @item --openpgp
 @opindex openpgp
-Reset all packet, cipher and digest options to strict OpenPGP
-behavior.  This option implies @option{--allow-old-cipher-algos}.  Use
-this option to reset all previous options like @option{--s2k-*},
-@option{--cipher-algo}, @option{--digest-algo} and
-@option{--compress-algo} to OpenPGP compliant values. All PGP
-workarounds are disabled.
+Set all packet, cipher and digest options to OpenPGP compatible
+(RFC-9580) behavior.  Note that not all of RFC-9580 is implemented by
+GnuPG.
 
 @item --rfc4880
 @opindex rfc4880
-Reset all packet, cipher and digest options to strict RFC-4880
-behavior.  This option implies @option{--allow-old-cipher-algos}.
-Note that this is currently the same thing as @option{--openpgp}.
+Set all packet, cipher and digest options to strict RFC-4880 behavior.
+RFC-4880 is the legacy version of the OpenPGP standard.  This option
+implies @option{--allow-old-cipher-algos}.
 
 @item --rfc4880bis
 @opindex rfc4880bis

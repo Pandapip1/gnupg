@@ -2348,6 +2348,12 @@ set_compliance_option (enum cmd_and_opt_values option)
       break;
 
     case oOpenPGP:
+      /* use MTIs from RFC 9580 at least: */
+      set_compliance_option (oGnuPG);
+      opt.compliance = CO_OPENPGP;
+      opt.flags.dsa2 = 1;
+      opt.allow_freeform_uid = 1;
+      break;
     case oRFC4880:
       /* This is effectively the same as RFC2440, but with
          "--enable-dsa2 --no-rfc2440-text --escape-from-lines

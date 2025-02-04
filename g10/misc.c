@@ -1484,12 +1484,16 @@ compliance_failure(void)
       ver="GnuPG";
       break;
 
-    case CO_RFC4880:
+    case CO_OPENPGP:
       ver="OpenPGP";
       break;
 
+    case CO_RFC4880:
+      ver="OpenPGP (older, RFC 4880)";
+      break;
+
     case CO_RFC2440:
-      ver="OpenPGP (older)";
+      ver="OpenPGP (oldest, RFC 2440)";
       break;
 
     case CO_PGP7:

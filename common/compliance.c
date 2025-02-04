@@ -85,6 +85,7 @@ static int *
 get_compliance_cache (enum gnupg_compliance_mode compliance, int for_rng)
 {
   static int r_gnupg   = -1, s_gnupg   = -1;
+  static int r_openpgp = -1, s_openpgp = -1;
   static int r_rfc4880 = -1, s_rfc4880 = -1;
   static int r_rfc2440 = -1, s_rfc2440 = -1;
   static int r_pgp7    = -1, s_pgp7    = -1;
@@ -97,6 +98,7 @@ get_compliance_cache (enum gnupg_compliance_mode compliance, int for_rng)
   switch (compliance)
     {
     case CO_GNUPG:   ptr = for_rng? &r_gnupg   : &s_gnupg  ; break;
+    case CO_OPENPGP: ptr = for_rng? &r_openpgp : &s_openpgp; break;
     case CO_RFC4880: ptr = for_rng? &r_rfc4880 : &s_rfc4880; break;
     case CO_RFC2440: ptr = for_rng? &r_rfc2440 : &s_rfc2440; break;
     case CO_PGP7:    ptr = for_rng? &r_pgp7    : &s_pgp7   ; break;
@@ -1052,6 +1054,7 @@ gnupg_status_compliance_flag (enum gnupg_compliance_mode compliance)
     {
     case CO_GNUPG:
       return "8";
+    case CO_OPENPGP:
     case CO_RFC4880:
     case CO_RFC2440:
     case CO_PGP7:
@@ -1184,7 +1187,8 @@ gnupg_compliance_option_string (enum gnupg_compliance_mode compliance)
   switch (compliance)
     {
     case CO_GNUPG:   return "--compliance=gnupg";
-    case CO_RFC4880: return "--compliance=openpgp";
+    case CO_OPENPGP: return "--compliance=openpgp";
+    case CO_RFC4880: return "--compliance=rfc4880";
     case CO_RFC2440: return "--compliance=rfc2440";
     case CO_PGP7:    return "--compliance=pgp7";
     case CO_PGP8:    return "--compliance=pgp8";
