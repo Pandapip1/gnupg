@@ -1589,12 +1589,11 @@ the opposite meaning. The options are:
 @itemx --disable-large-rsa
 @opindex enable-large-rsa
 @opindex disable-large-rsa
-With @option{--generate-key} and @option{--batch}, enable the creation
-of RSA secret keys as large as 8192 bit.  Note: 8192 bit is more than
-is generally recommended.  These large keys don't significantly
-improve security, but they are more expensive to use, and their
-signatures and certifications are larger.  This option is only
-available if the binary was build with large-secmem support.
+Enable the creation of RSA secret keys as large as 8192 bit.
+Note: 8192 bit is more than is generally recommended.  These large
+keys don't significantly improve security, but they are more expensive
+to use, and their signatures and certifications are larger.  This option
+is only available if the binary was build with large-secmem support.
 
 @item --enable-dsa2
 @itemx --disable-dsa2
