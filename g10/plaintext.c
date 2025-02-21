@@ -527,9 +527,9 @@ handle_plaintext (PKT_plaintext * pt, md_filter_context_t * mfx,
 	}
       pt->buf = NULL;
     }
-  else /* Clear text signature - don't hash the last CR,LF.   */
+  else /* Clear text signature.   */
     {
-      int state = 0;
+      int cr = 0;
 
       while ((c = iobuf_get (pt->buf)) != -1)
 	{
@@ -552,37 +552,10 @@ handle_plaintext (PKT_plaintext * pt, md_filter_context_t * mfx,
 	    }
 	  if (!mfx->md)
 	    continue;
-	  if (state == 2)
-	    {
-	      gcry_md_putc (mfx->md, '\r');
-	      gcry_md_putc (mfx->md, '\n');
-	      state = 0;
-	    }
-	  if (!state)
-	    {
-	      if (c == '\r')
-		state = 1;
-	      else if (c == '\n')
-		state = 2;
-	      else
-		gcry_md_putc (mfx->md, c);
-	    }
-	  else if (state == 1)
-	    {
-	      if (c == '\n')
-		state = 2;
-	      else
-		{
-		  gcry_md_putc (mfx->md, '\r');
-		  if (c == '\r')
-		    state = 1;
-		  else
-		    {
-		      state = 0;
-		      gcry_md_putc (mfx->md, c);
-		    }
-		}
-	    }
+          if ((c == '\n') && !cr)
+            gcry_md_putc (mfx->md, '\r');
+          gcry_md_putc (mfx->md, c);
+          cr = (c == '\r');
 	}
       if ((err = iobuf_error (pt->buf)))
         log_error ("problem reading source: %s\n", gpg_strerror (err));

@@ -30,12 +30,7 @@
 (for-each-p
  "Checking signing and verifying plain text messages"
  (lambda (source)
-   ((if (equal? "plain-3" source)
-	;; plain-3 does not end in a newline, and gpg will add one.
-	;; Therefore, we merely check that the verification is ok.
-	check-execution
-	;; Otherwise, we do check that we recover the original file.
-	check-identity)
+   (check-identity
     source
     (check-signing '(--passphrase-fd "0" --clear-sign) usrpass1)))
  (append plain-files '("plain-large")))
@@ -65,7 +60,7 @@ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 " #t ())
 
     ;; and one with an empty body
-    ("" #f ())
+    ("" #t ())
 
     ;; and one with one empty line at the end
     ("line 1
@@ -75,8 +70,10 @@ there is a blank line after this
 
 " #t ())
 
-    ;; I think this file will be constructed wrong (gpg 0.9.3) but it
-    ;; should verify okay anyway.
+    ;; Input text with trailing whitespace on any line will have the
+    ;; trailing whitespace stripped when clearsigning (see RFC 4880
+    ;; section 7.1), so verification will succeed, but the type-
+    ;; specific data passed to the digest will not be identical.
     ("this is a sig test
  " #f ())))
 

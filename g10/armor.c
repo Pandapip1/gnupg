@@ -787,6 +787,16 @@ fake_packet( armor_filter_context_t *afx, IOBUF a,
     }
 
     if( lastline ) { /* write last (ending) length header */
+      /* drop the final newline and any trailing whitespace before the BEGIN PGP SIGNATURE divider
+       * see RFC 4880 section 7.1 */
+        if (tempbuf_len && tempbuf[tempbuf_len-1] == '\n')
+          tempbuf_len -= 1;
+        if (tempbuf_len && tempbuf[tempbuf_len-1] == '\r')
+          tempbuf_len -= 1;
+        if( !afx->not_dash_escaped )
+          while (tempbuf_len && isblank(tempbuf[tempbuf_len-1]))
+            tempbuf_len -= 1;
+
         if(tempbuf_len<192)
 	  buf[len++]=tempbuf_len;
 	else

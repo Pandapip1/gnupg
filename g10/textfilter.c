@@ -167,7 +167,6 @@ copy_clearsig_text( IOBUF out, IOBUF inp, gcry_md_hd_t md,
     unsigned int bufsize = 0; /* and size of this buffer */
     unsigned int n;
     int truncated = 0;
-    int pending_lf = 0;
 
    if( !escape_dash )
 	escape_from = 0;
@@ -185,16 +184,15 @@ copy_clearsig_text( IOBUF out, IOBUF inp, gcry_md_hd_t md,
 
 	/* update the message digest */
 	if( escape_dash ) {
-	    if( pending_lf ) {
-		gcry_md_putc ( md, '\r' );
-		gcry_md_putc ( md, '\n' );
-	    }
 	    gcry_md_write ( md, buffer,
                             len_without_trailing_chars (buffer, n, " \t\r\n"));
+            if (buffer[n-1] == '\n') {
+		gcry_md_putc ( md, '\r' );
+		gcry_md_putc ( md, '\n' );
+            }
 	}
 	else
             gcry_md_write ( md, buffer, n );
-	pending_lf = buffer[n-1] == '\n';
 
 	/* write the output */
 	if(    ( escape_dash && *buffer == '-')
@@ -231,11 +229,8 @@ copy_clearsig_text( IOBUF out, IOBUF inp, gcry_md_hd_t md,
     }
 
     /* at eof */
-    if( !pending_lf ) { /* make sure that the file ends with a LF */
-	iobuf_writestr( out, LF );
-	if( !escape_dash )
-	    gcry_md_putc( md, '\n' );
-    }
+    /* add a newline before signature is emitted: */
+    iobuf_writestr( out, LF );
 
     if( truncated )
 	log_info(_("input line longer than %d characters\n"), MAX_LINELEN );
