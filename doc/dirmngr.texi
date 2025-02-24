@@ -349,7 +349,9 @@ If the value @code{clear} is used for @var{name}, all previously
 configured values are removed.  This can be used to override a value
 specified in the global config file.
 
-There is no default keyserver since version 2.5.3.
+If no keyserver is explicitly configured, dirmngr will use the
+built-in default of @code{https://keyserver.ubuntu.com}.  To avoid the
+use of a default keyserver the value @code{none} can be used.
 
 Windows users with a keyserver running on their Active Directory
 may use the short form @code{ldap:///} for @var{name} to access this directory.

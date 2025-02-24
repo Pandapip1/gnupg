@@ -855,7 +855,6 @@ Noteworthy changes in version 2.5.3 (2025-01-09)
     renamed to --deprecated-supervised as preparation for their
     removal.  [rGa019a0fcd8]
 
-  * There is no more default for a keyserver.
 
   See-also: gnupg-announce/2025q1/000489.html
   Release-info: https://dev.gnupg.org/T7442
