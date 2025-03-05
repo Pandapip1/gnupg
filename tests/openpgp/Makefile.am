@@ -103,6 +103,7 @@ XTESTS = \
 	delete-keys.scm \
 	gpgconf.scm \
 	add-recipient.scm \
+	issue7539.scm \
 	issue2015.scm \
 	issue2346.scm \
 	issue2417.scm \
@@ -173,6 +174,8 @@ TEST_FILES = pubring.asc secring.asc plain-1o.asc plain-2o.asc plain-3o.asc \
 	     key-selection/2.asc \
 	     key-selection/3.asc \
 	     key-selection/4.asc \
+	     issue7539-signer.asc \
+	     issue7539-message.asc \
 	     trust-pgp/scenario1.asc \
 	     trust-pgp/scenario2.asc \
 	     trust-pgp/scenario3.asc \
