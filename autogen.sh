@@ -263,8 +263,12 @@ if [ "$myhost" = "find-version" ]; then
       ingit=yes
       tmp=$(git describe --match "${matchstr1}" $matchexcl --long 2>/dev/null)
       if [ -n "$tmp" ]; then
-          tmp=$(echo "$tmp" | sed s/^"$package"// \
-                    | awk -F- '$3!=0 && $3 !~ /^beta/ {print"-beta"$3}')
+          tmp=$(echo "$tmp" | sed s/^"$package"-// \
+                    | awk -F- '$2!=0 && $2 !~ /^beta/ {OFS="-"; $1=""; print $0}')
+          if [[ ${tmp%%beta*} == $tmp ]]; then
+            vers=$vers$tmp
+            tmp=""
+          fi
       else
           # (due tof "-base" in the tag we need to take the 4th field)
           tmp=$(git describe --match "${matchstr2}" $matchexcl --long 2>/dev/null)
