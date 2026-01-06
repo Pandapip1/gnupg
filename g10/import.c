@@ -1087,9 +1087,7 @@ read_block( IOBUF a, unsigned int options,
           break;
 
         case PKT_RING_TRUST:
-          /* Skip those packets unless we are in restore mode.  */
-          if ((opt.import_options & IMPORT_RESTORE))
-            goto x_default;
+          /* Skip trust packets.  */
           free_packet (pkt, &parsectx);
           init_packet(pkt);
           break;
