@@ -1584,11 +1584,16 @@ armor_filter( void *opaque, int control,
         /* Note that in a cleartext signature truncated lines in the
          * plaintext are detected and propagated to the signature
          * checking code by inserting a \f into the plaintext.  We do
-         * not use log_info here because some of the truncated lines
-         * are harmless.  */
-	if( afx->truncated )
-	    log_info(_("invalid armor: line longer than %d characters\n"),
-		      MAX_LINELEN );
+         * not use log_error here because some of the truncated lines
+         * are harmless, in compatibility mode.  */
+        if( afx->truncated ) {
+            if((opt.compat_flags & COMPAT_IGNORE_TRUNCATED_LINE))
+                log_info(_("invalid armor: line longer than %d characters\n"),
+                         MAX_LINELEN );
+            else
+                log_error(_("invalid armor: line longer than %d characters\n"),
+                          MAX_LINELEN );
+        }
 	/* issue an error to enforce dissemination of correct software */
 	if( afx->qp_detected )
 	    log_error(_("quoted printable character in armor - "
