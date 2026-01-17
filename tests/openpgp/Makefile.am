@@ -169,6 +169,11 @@ TEST_FILES = pubring.asc secring.asc plain-1o.asc plain-2o.asc plain-3o.asc \
 	     tofu/cross-sigs/871C2247-3.txt \
 	     tofu/cross-sigs/871C2247-4.gpg \
 	     tofu/cross-sigs/README \
+	     import-incomplete/primary+revocation.asc \
+	     import-incomplete/primary+subkey+sub-revocation.asc \
+	     import-incomplete/primary+subkey+sub-sig.asc \
+	     import-incomplete/primary+uid.asc \
+	     import-incomplete/primary+uid-sig.asc \
 	     key-selection/0.asc \
 	     key-selection/1.asc \
 	     key-selection/2.asc \
