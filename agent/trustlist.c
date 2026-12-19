@@ -727,6 +727,8 @@ agent_marktrusted (ctrl_t ctrl, const char *name, const char *fpr, int flag)
   char *nameformatted;
   int is_disabled;
   int yes_i_trust;
+  char *p;
+  int i;
 
   /* Check whether we are at all allowed to modify the trustlist.
      This is useful so that the trustlist may be a symlink to a global
@@ -763,11 +765,25 @@ agent_marktrusted (ctrl_t ctrl, const char *name, const char *fpr, int flag)
       return gpg_error (GPG_ERR_NOT_TRUSTED);
     }
 
-
   /* Insert a new one. */
-  nameformatted = reformat_name (name, "%0A   ");
+  nameformatted = reformat_name (name, "%0A   ");  /* 3 blanks */
   if (!nameformatted)
     return gpg_error_from_syserror ();
+  /* Make sure the string has no more than 7 DN parts.  This is so
+   * that the Pinetry won't scroll this away.  We are only looking for
+   * 2 blanks despite that we inserted 3; this is sufficient.  */
+  for (p = nameformatted, i=0 ;(p = strstr (p, "%0A  ")); p++)
+    if (++i > 7)
+      {
+        /* Replace "%0A  " and terminate string. */
+        strcpy (p, "[...]");
+        break;
+      }
+  /* And limit the total length also so that it will fit into an
+   * Assuan line along with some extra data.  Note that we may end up
+   * with two ellipses inserted. */
+  if (strlen (nameformatted) > 510)
+    strcpy (nameformatted+500, "[...]");
 
   /* First a general question whether this is trusted.  */
   desc = xtryasprintf (
@@ -814,6 +830,11 @@ agent_marktrusted (ctrl_t ctrl, const char *name, const char *fpr, int flag)
   if (yes_i_trust)
     {
       const char *correct, *wrong;
+
+      /* Note that NAMEFORMATTED is already limited in length so that
+       * the entire DESC will fit into an Assuan line and a rogue DN
+       * including a made-up fingerprint string does truncated the
+       * real fingerprint FPRFORMATTED.  */
       desc = xtryasprintf
         (
          /* TRANSLATORS: This prompt is shown by the Pinentry and has
