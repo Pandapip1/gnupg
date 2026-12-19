@@ -709,6 +709,41 @@ reformat_name (const char *name, const char *replstring)
 }
 
 
+/* Modify STRING in-place so that no line is larger than what we can
+ * read from the trustlist.  This function should obiously only used
+ * for comment lines.  Note that we do not care about breaking utf-8
+ * chars.  */
+static void
+truncate_lines_for_write (char *string)
+{
+  char *src, *dst;
+  int n;
+  int idle = 0;
+
+  if (!string)
+    return;
+
+  for (dst = src = string, n=0; *src; src++)
+    {
+      if (*src == '\n')
+        {
+          *dst++ = *src;
+          n = idle = 0;
+        }
+      else if (idle)
+        ;
+      else if (++n > 195)  /* With ellipses we allow up to 200 chars.  */
+        {
+          dst = stpcpy (dst, "[...]");
+          idle = 1;
+        }
+      else
+        *dst++ = *src;
+    }
+  *dst = 0;
+}
+
+
 /* Insert the given fpr into our trustdb.  We expect FPR to be an all
    uppercase hexstring of 40 characters. FLAG is either 'P' or 'C'.
    This function does first check whether that key has already been
@@ -933,6 +968,7 @@ agent_marktrusted (ctrl_t ctrl, const char *name, const char *fpr, int flag)
   es_fputs ("\n# ", fp);
   xfree (nameformatted);
   nameformatted = reformat_name (name, "\n# ");
+  truncate_lines_for_write (nameformatted);
   if (!nameformatted || strchr (name, '\n'))
     {
       /* Note that there should never be a LF in NAME but we better

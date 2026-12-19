@@ -218,6 +218,7 @@ Note that such a comment will be removed if the git commit option
   - GnuPG-bug-id :: Values are comma or space delimited bug numbers
                     from bug.gnupg.org pertaining to this commit.
   - Debian-bug-id :: Same as above but from the Debian bug tracker.
+  - Other-bug-id :: Other bug ids (neither GnuPG nor Debian)
   - CVE-id :: CVE id number pertaining to this commit.
   - Regression-due-to :: Commit id of the regression fixed by this commit.
   - Fixes-commit :: Commit id this commit fixes.
@@ -236,6 +237,7 @@ Note that such a comment will be removed if the git commit option
   - Cherry-picked-from :: Value is the commit id optionally followed
                           by a comment indicating the branch.  This is
                           similar to the "git cherry-pick -x" way.
+  - Credit :: Other arbitrary credits.
 
 
 ** Sending patches
