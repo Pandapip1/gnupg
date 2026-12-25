@@ -230,6 +230,7 @@ static npth_mutex_t reader_table_lock;
 #define PCSC_E_NO_SERVICE              0x8010001D
 #define PCSC_E_SERVICE_STOPPED         0x8010001E
 #define PCSC_E_NO_READERS_AVAILABLE    0x8010002E
+#define PCSC_W_UNPOWERED_CARD          0x80100067
 #define PCSC_W_RESET_CARD              0x80100068
 #define PCSC_W_REMOVED_CARD            0x80100069
 
@@ -652,6 +653,7 @@ pcsc_error_to_sw (long ec)
     case PCSC_E_SHARING_VIOLATION:   rc = SW_HOST_LOCKING_FAILED; break;
     case PCSC_E_NO_SMARTCARD:        rc = SW_HOST_NO_CARD; break;
     case PCSC_W_REMOVED_CARD:        rc = SW_HOST_NO_CARD; break;
+    case PCSC_W_UNPOWERED_CARD:      rc = SW_HOST_CARD_INACTIVE; break;
 
     case PCSC_E_INVALID_TARGET:
     case PCSC_E_INVALID_VALUE:
@@ -798,7 +800,7 @@ pcsc_send_apdu (int slot, unsigned char *apdu, size_t apdulen,
 
   /* Handle fatal errors which require shutdown of reader.  */
   if (err == PCSC_E_NOT_TRANSACTED || err == PCSC_W_RESET_CARD
-      || err == PCSC_W_REMOVED_CARD)
+      || err == PCSC_W_REMOVED_CARD || err == PCSC_W_UNPOWERED_CARD)
     {
       reader_table[slot].pcsc.current_state = PCSC_STATE_UNAWARE;
       scd_kick_the_loop ();
