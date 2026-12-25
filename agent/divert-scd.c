@@ -248,28 +248,26 @@ divert_pkdecrypt (ctrl_t ctrl,
   return rc;
 }
 
-gpg_error_t
-agent_card_ecc_kem (ctrl_t ctrl, const unsigned char *ecc_ct,
-                    size_t ecc_point_len, unsigned char *ecc_ecdh)
+/* Store the ECC result ECDH of length LEN returned by the card at
+ * ECC_ECDH as a point of length ECC_POINT_LEN.  With ALLOW_X_ONLY set
+ * an x-coordinate-only result is accepted and padded.  */
+static gpg_error_t
+card_ecdh_to_point (const unsigned char *ecdh, size_t len,
+                    size_t ecc_point_len, int allow_x_only,
+                    unsigned char *ecc_ecdh)
 {
-  gpg_error_t err = 0;
-  unsigned char *ecdh = NULL;
-  size_t len;
-  int rc;
-  char hexgrip[KEYGRIP_LEN*2+1];
-
-  bin2hex (ctrl->keygrip, KEYGRIP_LEN, hexgrip);
-  rc = agent_card_pkdecrypt (ctrl, hexgrip,
-                             ecc_ct, ecc_point_len, &ecdh, &len, NULL);
-  if (rc)
-    return rc;
-
   if (len == ecc_point_len)
     memcpy (ecc_ecdh, ecdh, len);
   else if (len && (len - 1) * 2 == ecc_point_len - 1
            && (ecdh[0] == 0x41 || (ecdh[0] & ~1) == 0x02))
     {
       /* It's x-coordinate-only (compressed) point representation.  */
+      if (!allow_x_only)
+        {
+          log_error ("the card returned only the x-coordinate"
+                     " of the ECC shared point\n");
+          return gpg_error (GPG_ERR_INV_DATA);
+        }
       memcpy (ecc_ecdh, ecdh, len);
       memset (ecc_ecdh + len, 0, ecc_point_len - len);
     }
@@ -282,8 +280,77 @@ agent_card_ecc_kem (ctrl_t ctrl, const unsigned char *ecc_ct,
                   __func__, len, ecc_point_len);
       return gpg_error (GPG_ERR_INV_DATA);
     }
+  return 0;
+}
 
+
+gpg_error_t
+agent_card_ecc_kem (ctrl_t ctrl, const unsigned char *ecc_ct,
+                    size_t ecc_point_len, unsigned char *ecc_ecdh)
+{
+  gpg_error_t err;
+  unsigned char *ecdh = NULL;
+  size_t len;
+  int rc;
+  char hexgrip[KEYGRIP_LEN*2+1];
+
+  bin2hex (ctrl->keygrip, KEYGRIP_LEN, hexgrip);
+  rc = agent_card_pkdecrypt (ctrl, hexgrip,
+                             ecc_ct, ecc_point_len, &ecdh, &len, NULL);
+  if (rc)
+    return rc;
+
+  err = card_ecdh_to_point (ecdh, len, ecc_point_len, 1, ecc_ecdh);
   xfree (ecdh);
+  return err;
+}
+
+
+/* Decapsulate the ECC ciphertext ECC_CT and the ML-KEM ciphertext
+ * MLKEM_CT with the Kyber key on the card in one operation.  The ECC
+ * shared point of length ECC_POINT_LEN is stored at ECC_ECDH and the
+ * ML-KEM shared secret of length MLKEM_SS_LEN at MLKEM_SS.  */
+gpg_error_t
+agent_card_kyber_kem (ctrl_t ctrl,
+                      const unsigned char *ecc_ct, size_t ecc_point_len,
+                      const unsigned char *mlkem_ct, size_t mlkem_ct_len,
+                      unsigned char *ecc_ecdh,
+                      unsigned char *mlkem_ss, size_t mlkem_ss_len)
+{
+  gpg_error_t err;
+  unsigned char *indata;
+  unsigned char *result = NULL;
+  size_t len;
+  char hexgrip[KEYGRIP_LEN*2+1];
+
+  indata = xtrymalloc (ecc_point_len + mlkem_ct_len);
+  if (!indata)
+    return gpg_error_from_syserror ();
+  memcpy (indata, ecc_ct, ecc_point_len);
+  memcpy (indata + ecc_point_len, mlkem_ct, mlkem_ct_len);
+
+  bin2hex (ctrl->keygrip, KEYGRIP_LEN, hexgrip);
+  err = agent_card_pkdecrypt (ctrl, hexgrip, indata,
+                              ecc_point_len + mlkem_ct_len,
+                              &result, &len, NULL);
+  xfree (indata);
+  if (err)
+    return err;
+
+  if (len <= mlkem_ss_len)
+    {
+      if (opt.verbose)
+        log_info ("%s: Kyber result length invalid (%zu)\n", __func__, len);
+      err = gpg_error (GPG_ERR_INV_DATA);
+    }
+  else
+    err = card_ecdh_to_point (result, len - mlkem_ss_len, ecc_point_len, 0,
+                              ecc_ecdh);
+  if (!err)
+    memcpy (mlkem_ss, result + len - mlkem_ss_len, mlkem_ss_len);
+
+  wipememory (result, len);
+  xfree (result);
   return err;
 }
 

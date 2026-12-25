@@ -362,7 +362,11 @@ ecc_get_curve (ctrl_t ctrl, gcry_sexp_t s_skey, const char **r_curve)
  * access smartcard, internally.  With the ECC_KEM_FLAG_NO_REVERSE
  * set in flags the possible reversing of the secret key is
  * suppressed.  If R_ECC_SHARED_LEN is given the actual to be used
- * length of ECC_SHARED is stored there on success. */
+ * length of ECC_SHARED is stored there on success.  If MLKEM_CT is
+ * not NULL the key is the ECC part of a Kyber key on a smartcard: the
+ * card decapsulates the ML-KEM ciphertext (MLKEM_CT,MLKEM_CT_LEN) in
+ * the same operation and the ML-KEM shared secret is stored at
+ * MLKEM_SS with length MLKEM_SS_LEN.  */
 static gpg_error_t
 ecc_kem_decap (ctrl_t ctrl, unsigned int flags,
                gcry_sexp_t s_skey0,
@@ -371,7 +375,9 @@ ecc_kem_decap (ctrl_t ctrl, unsigned int flags,
                unsigned char ecc_shared[ECC_POINT_LEN_MAX],
                size_t *r_ecc_shared_len,
                unsigned char ecc_pk[ECC_POINT_LEN_MAX],
-               const struct gnupg_ecc_params **r_ecc)
+               const struct gnupg_ecc_params **r_ecc,
+               const unsigned char *mlkem_ct, size_t mlkem_ct_len,
+               unsigned char *mlkem_ss, size_t mlkem_ss_len)
 {
   gpg_error_t err;
   const char *curve;
@@ -428,6 +434,14 @@ ecc_kem_decap (ctrl_t ctrl, unsigned int flags,
   if (DBG_CRYPTO)
     log_printhex (ecc_ct, ecc->point_len, "ECC    ephem:");
 
+  if (mlkem_ct && (!(shadow_info0 || !s_skey0)
+                   || (s_skey0 && agent_is_tpm2_key (s_skey0))))
+    {
+      log_error ("%s: the ECC key of a Kyber key on a card"
+                 " is not on the card\n", __func__);
+      return gpg_error (GPG_ERR_UNUSABLE_SECKEY);
+    }
+
   if (shadow_info0 || !s_skey0)
     {
       if (s_skey0 && agent_is_tpm2_key (s_skey0))
@@ -442,7 +456,13 @@ ecc_kem_decap (ctrl_t ctrl, unsigned int flags,
         }
       else
         {
-          err = agent_card_ecc_kem (ctrl, ecc_ct, ecc->point_len, ecc_shared);
+          if (mlkem_ct)
+            err = agent_card_kyber_kem (ctrl, ecc_ct, ecc->point_len,
+                                        mlkem_ct, mlkem_ct_len,
+                                        ecc_shared, mlkem_ss, mlkem_ss_len);
+          else
+            err = agent_card_ecc_kem (ctrl, ecc_ct, ecc->point_len,
+                                      ecc_shared);
           if (err)
             {
               log_error ("smartcard decryption failed: %s\n",
@@ -474,6 +494,56 @@ ecc_kem_decap (ctrl_t ctrl, unsigned int flags,
   return 0;
 }
 
+/* The ML-KEM variants by the lengths of their keys.  */
+static const struct mlkem_params_s
+{
+  enum gcry_kem_algos algo;
+  size_t pk_len, sk_len, ct_len, ss_len;
+} mlkem_params[] =
+  {
+    { GCRY_KEM_MLKEM512,  GCRY_KEM_MLKEM512_PUBKEY_LEN,
+      GCRY_KEM_MLKEM512_SECKEY_LEN, GCRY_KEM_MLKEM512_CIPHER_LEN,
+      GCRY_KEM_MLKEM512_SHARED_LEN },
+    { GCRY_KEM_MLKEM768,  GCRY_KEM_MLKEM768_PUBKEY_LEN,
+      GCRY_KEM_MLKEM768_SECKEY_LEN, GCRY_KEM_MLKEM768_CIPHER_LEN,
+      GCRY_KEM_MLKEM768_SHARED_LEN },
+    { GCRY_KEM_MLKEM1024, GCRY_KEM_MLKEM1024_PUBKEY_LEN,
+      GCRY_KEM_MLKEM1024_SECKEY_LEN, GCRY_KEM_MLKEM1024_CIPHER_LEN,
+      GCRY_KEM_MLKEM1024_SHARED_LEN },
+    { 0 }
+  };
+
+
+/* Return an error unless the shadowed keys with SHADOW_INFO0 and
+ * SHADOW_INFO1 are on the same smartcard.  */
+static gpg_error_t
+same_card_p (const unsigned char *shadow_info0,
+             const unsigned char *shadow_info1)
+{
+  gpg_error_t err;
+  char *serialno0 = NULL;
+  char *serialno1 = NULL;
+
+  if (!shadow_info0)
+    err = gpg_error (GPG_ERR_UNUSABLE_SECKEY);
+  else
+    {
+      err = parse_shadow_info (shadow_info0, &serialno0, NULL, NULL);
+      if (!err)
+        err = parse_shadow_info (shadow_info1, &serialno1, NULL, NULL);
+      if (!err && strcmp (serialno0, serialno1))
+        err = gpg_error (GPG_ERR_UNUSABLE_SECKEY);
+    }
+  if (gpg_err_code (err) == GPG_ERR_UNUSABLE_SECKEY)
+    log_error ("the two keys of a composite key on a card"
+               " are not on the same card\n");
+
+  xfree (serialno0);
+  xfree (serialno1);
+  return err;
+}
+
+
 /* For composite PGP KEM (ECC+ML-KEM), decrypt CIPHERTEXT using KEM API.
    First keygrip is for ECC, second keygrip is for PQC.  CIPHERTEXT
    should follow the format of:
@@ -486,7 +556,8 @@ ecc_kem_decap (ctrl_t ctrl, unsigned int flags,
         s: encrypted session key
         fixed-info: A buffer with the fixed info.
 
-   FIXME: For now, possible PQC key on smartcard is not yet supported.
+   If the PQC key is on a smartcard, the ECC key must be on the same
+   card, which decapsulates both in one operation.
   */
 static gpg_error_t
 composite_pgp_kem_decrypt (ctrl_t ctrl, const char *desc_text,
@@ -516,11 +587,11 @@ composite_pgp_kem_decrypt (ctrl_t ctrl, const char *desc_text,
   size_t ecc_shared_len, ecc_point_len;
   const struct gnupg_ecc_params *ecc;
 
-  enum gcry_kem_algos mlkem_kem_algo;
+  const struct mlkem_params_s *mlkem;
+  gcry_mpi_t mlkem_pk_mpi = NULL;
   gcry_mpi_t mlkem_sk_mpi = NULL;
   gcry_mpi_t mlkem_ct_mpi = NULL;
-  const unsigned char *mlkem_sk;
-  size_t mlkem_sk_len;
+  const unsigned char *mlkem_sk = NULL;
   const unsigned char *mlkem_ct;
   size_t mlkem_ct_len;
   unsigned char mlkem_ss[GCRY_KEM_MLKEM1024_SHARED_LEN];
@@ -546,7 +617,6 @@ composite_pgp_kem_decrypt (ctrl_t ctrl, const char *desc_text,
   err = agent_key_from_file (ctrl, NULL, desc_text,
                              ctrl->keygrip1, &shadow_info1,
                              CACHE_MODE_NORMAL, NULL, &s_skey1, NULL, NULL);
-  /* Here assumes no smartcard for ML-KEM, but private key in a file.  */
   if (err)
     {
       log_error ("failed to read the another secret key\n");
@@ -585,14 +655,73 @@ composite_pgp_kem_decrypt (ctrl_t ctrl, const char *desc_text,
       goto leave;
     }
 
-  /* Firstly, ECC part.  */
+  /* Get the ML-KEM parameters from the length of the secret key or,
+   * for a key on a smartcard, of the public key.  */
+  if (shadow_info1)
+    {
+      err = same_card_p (shadow_info0, shadow_info1);
+      if (err)
+        goto leave;
+      err = gcry_sexp_extract_param (s_skey1, NULL, "/p", &mlkem_pk_mpi, NULL);
+      if (err)
+        {
+          if (opt.verbose)
+            log_info ("%s: extracting p from PQ key failed\n", __func__);
+          goto leave;
+        }
+      gcry_mpi_get_opaque (mlkem_pk_mpi, &nbits);
+      len = (nbits+7)/8;
+      for (mlkem = mlkem_params; mlkem->pk_len; mlkem++)
+        if (mlkem->pk_len == len)
+          break;
+    }
+  else
+    {
+      err = gcry_sexp_extract_param (s_skey1, NULL, "/s", &mlkem_sk_mpi, NULL);
+      if (err)
+        {
+          if (opt.verbose)
+            log_info ("%s: extracting s from PQ key failed\n", __func__);
+          goto leave;
+        }
+      mlkem_sk = gcry_mpi_get_opaque (mlkem_sk_mpi, &nbits);
+      len = (nbits+7)/8;
+      for (mlkem = mlkem_params; mlkem->pk_len; mlkem++)
+        if (mlkem->sk_len == len)
+          break;
+    }
+  if (!mlkem->pk_len)
+    {
+      if (opt.verbose)
+        log_info ("%s: PQ key length invalid (%zu)\n", __func__, len);
+      err = gpg_error (GPG_ERR_INV_DATA);
+      goto leave;
+    }
+  mlkem_ss_len = mlkem->ss_len;
+  mlkem_ct_len = mlkem->ct_len;
+
+  mlkem_ct = gcry_mpi_get_opaque (mlkem_ct_mpi, &nbits);
+  len = (nbits+7)/8;
+  if (len != mlkem_ct_len)
+    {
+      if (opt.verbose)
+        log_info ("%s: PQ cipher text length invalid (%zu)\n",
+                  __func__, mlkem_ct_len);
+      err = gpg_error (GPG_ERR_INV_DATA);
+      goto leave;
+    }
+
+  /* Firstly, ECC part.  A card with the Kyber key also decapsulates
+   * the ML-KEM part.  */
   /* For the rfc-9980 combiner we assume that cv25519 keys are not to
    * be reversed.  */
   ecc_point_len = ecc_ct_len;
   err = ecc_kem_decap (ctrl, (combiner_type == 2)? ECC_KEM_FLAG_NO_REVERSE : 0,
                        s_skey0, shadow_info0,
                        ecc_ct, ecc_point_len,
-                       /*outputs:*/ ecc_ecdh, NULL, ecc_pk, &ecc);
+                       /*outputs:*/ ecc_ecdh, NULL, ecc_pk, &ecc,
+                       shadow_info1? mlkem_ct : NULL, mlkem_ct_len,
+                       mlkem_ss, mlkem_ss_len);
   if (err)
     goto leave;
   if (combiner_type == 1) /* BSI specified method.  */
@@ -617,59 +746,17 @@ composite_pgp_kem_decrypt (ctrl_t ctrl, const char *desc_text,
     ecc_shared_len = 0;  /* ECC_SS is not used.  */
 
   /* Secondly, PQC part.  For now, we assume ML-KEM.  */
-  err = gcry_sexp_extract_param (s_skey1, NULL, "/s", &mlkem_sk_mpi, NULL);
-  if (err)
+  if (!shadow_info1)
     {
-      if (opt.verbose)
-        log_info ("%s: extracting s from PQ key failed\n", __func__);
-      goto leave;
-    }
-  mlkem_sk = gcry_mpi_get_opaque (mlkem_sk_mpi, &nbits);
-  mlkem_sk_len = (nbits+7)/8;
-  if (mlkem_sk_len == GCRY_KEM_MLKEM512_SECKEY_LEN)
-    {
-      mlkem_kem_algo = GCRY_KEM_MLKEM512;
-      mlkem_ss_len   = GCRY_KEM_MLKEM512_SHARED_LEN;
-      mlkem_ct_len   = GCRY_KEM_MLKEM512_CIPHER_LEN;
-    }
-  else if (mlkem_sk_len == GCRY_KEM_MLKEM768_SECKEY_LEN)
-    {
-      mlkem_kem_algo = GCRY_KEM_MLKEM768;
-      mlkem_ss_len   = GCRY_KEM_MLKEM768_SHARED_LEN;
-      mlkem_ct_len   = GCRY_KEM_MLKEM768_CIPHER_LEN;
-    }
-  else if (mlkem_sk_len == GCRY_KEM_MLKEM1024_SECKEY_LEN)
-    {
-      mlkem_kem_algo = GCRY_KEM_MLKEM1024;
-      mlkem_ss_len   = GCRY_KEM_MLKEM1024_SHARED_LEN;
-      mlkem_ct_len   = GCRY_KEM_MLKEM1024_CIPHER_LEN;
-    }
-  else
-    {
-      if (opt.verbose)
-        log_info ("%s: PQ key length invalid (%zu)\n", __func__, mlkem_sk_len);
-      err = gpg_error (GPG_ERR_INV_DATA);
-      goto leave;
-    }
-
-  mlkem_ct = gcry_mpi_get_opaque (mlkem_ct_mpi, &nbits);
-  len = (nbits+7)/8;
-  if (len != mlkem_ct_len)
-    {
-      if (opt.verbose)
-        log_info ("%s: PQ cipher text length invalid (%zu)\n",
-                  __func__, mlkem_ct_len);
-      err = gpg_error (GPG_ERR_INV_DATA);
-      goto leave;
-    }
-  err = gcry_kem_decap (mlkem_kem_algo, mlkem_sk, mlkem_sk_len,
-                        mlkem_ct, mlkem_ct_len, mlkem_ss, mlkem_ss_len,
-                        NULL, 0);
-  if (err)
-    {
-      if (opt.verbose)
-        log_info ("%s: gcry_kem_decap for PQ failed\n", __func__);
-      goto leave;
+      err = gcry_kem_decap (mlkem->algo, mlkem_sk, mlkem->sk_len,
+                            mlkem_ct, mlkem_ct_len, mlkem_ss, mlkem_ss_len,
+                            NULL, 0);
+      if (err)
+        {
+          if (opt.verbose)
+            log_info ("%s: gcry_kem_decap for PQ failed\n", __func__);
+          goto leave;
+        }
     }
   if (DBG_CRYPTO)
     log_printhex (mlkem_ss, mlkem_ss_len, "MLKEM shared:");
@@ -746,6 +833,7 @@ composite_pgp_kem_decrypt (ctrl_t ctrl, const char *desc_text,
   wipememory (sessionkey, sizeof sessionkey);
 
   mpi_release (ecc_ct_mpi);
+  mpi_release (mlkem_pk_mpi);
   mpi_release (mlkem_sk_mpi);
   mpi_release (mlkem_ct_mpi);
   mpi_release (encrypted_sessionkey_mpi);
@@ -971,7 +1059,8 @@ composite_cms_kem_decrypt (ctrl_t ctrl, const char *desc_text,
   err = ecc_kem_decap (ctrl, (ECC_KEM_FLAG_NO_REVERSE | ECC_KEM_FLAG_X_ONLY),
                        s_skey0, shadow_info0, ecc_encaps, ecc_encaps_len,
                        /* outputs: */ ecc_shared, &ecc_shared_len,
-                                      ecc_pubkey, &ecc);
+                                      ecc_pubkey, &ecc,
+                       NULL, 0, NULL, 0);
   if (err)
     goto leave;
 
@@ -1228,7 +1317,8 @@ ecc_kem_decrypt (int kemid, ctrl_t ctrl, const char *desc_text,
   err = ecc_kem_decap (ctrl, (kdfvariant == 9580)? ECC_KEM_FLAG_NO_REVERSE : 0,
                        s_skey, shadow_info,
                        ecc_ct, ecc_point_len,
-                       /*outputs:*/ ecc_ecdh, NULL, ecc_pk, &ecc);
+                       /*outputs:*/ ecc_ecdh, NULL, ecc_pk, &ecc,
+                       NULL, 0, NULL, 0);
   if (err)
     goto leave;
   if (kdfvariant == 9580)
