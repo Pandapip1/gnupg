@@ -259,6 +259,10 @@ test_get_keyalgo_string (void)
        { GCRY_PK_ECDH,   0, "1.3.132.0.35",           "nistp521"  },
        { GCRY_PK_ECDH,   0, "1.2.3.4.5.6",            "E_1.2.3.4.5.6" },
        { GCRY_PK_ECDH,   0, BADOID,    "E_1.3.6.1.4.1.11591.2.12242973" },
+       { GCRY_PK_KEM,  768, "1.2.840.10045.3.1.7",    "ky768_nistp256" },
+       { GCRY_PK_KEM,  768, "NIST P-256",             "ky768_nistp256" },
+       { GCRY_PK_KEM,  768, "1.3.36.3.3.2.8.1.1.11",  "ky768_bp384" },
+       { GCRY_PK_KEM, 1024, "1.3.36.3.3.2.8.1.1.11",  "ky1024_bp384" },
 
        /* Some again to test existing lookups.  */
        { GCRY_PK_RSA, 768,  NULL, "rsa768"  },
@@ -267,6 +271,8 @@ test_get_keyalgo_string (void)
        { GCRY_PK_ECDH,   0, "1.3.6.1.4.1.11591.15.1", "ed25519" },
        { GCRY_PK_ECDH,   0, "1.3.6.1.4.1.3029.1.5.1", "cv25519" },
        { GCRY_PK_ECDH,   0, "1.3.36.3.3.2.8.1.1.7",   "brainpoolP256r1" },
+       { GCRY_PK_KEM,  768, "1.3.36.3.3.2.8.1.1.11",  "ky768_bp384" },
+       { GCRY_PK_KEM, 1024, "1.3.36.3.3.2.8.1.1.11",  "ky1024_bp384" },
        { 47114711,    1000, NULL, "unknown_47114711" }
       };
   int idx;

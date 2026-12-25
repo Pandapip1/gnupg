@@ -677,6 +677,8 @@ map_openpgp_pk_to_gcry (pubkey_algo_t algo)
  * "ed25519"    - ECC using the curve Ed25519.
  * "E_1.2.3.4"  - ECC using the unsupported curve with OID "1.2.3.4".
  * "E_1.3.6.1.4.1.11591.2.12242973" - ECC with a bogus OID.
+ * "ky768_nistp256" - Kyber with ML-KEM-768 and the ECC curve NIST P-256;
+ *                NBITS gives the ML-KEM size.
  * "unknown_N"  - Unknown OpenPGP algorithm N.
  *                If N is > 110 this is a gcrypt algo.
  */
@@ -697,10 +699,33 @@ get_keyalgo_string (enum gcry_pk_algos algo,
     case GCRY_PK_ECDH:
     case GCRY_PK_ECDSA:
     case GCRY_PK_EDDSA: prefix = "";    break;
+    case GCRY_PK_KEM:   prefix = "ky";  break;
     default:            prefix = NULL;  break;
     }
 
-  if (prefix && *prefix && nbits)
+  if (algo == GCRY_PK_KEM && nbits && curve)
+    {
+      const char *curvename;
+
+      for (i=0; i < keyalgo_strings_used; i++)
+        {
+          if (keyalgo_strings[i].algo == algo
+              && keyalgo_strings[i].nbits == nbits
+              && keyalgo_strings[i].curve
+              && !ascii_strcasecmp (keyalgo_strings[i].curve, curve))
+            return keyalgo_strings[i].name;
+        }
+
+      /* Not yet in the table - add it.  */
+      curvename = openpgp_oid_to_curve (openpgp_curve_to_oid (curve, NULL,
+                                                              NULL, -1), 2);
+      if (curvename)
+        name = xasprintf ("%s%u_%s", prefix, nbits, curvename);
+      else
+        name = xasprintf ("%s%u_E_%s", prefix, nbits, curve);
+      curvebuf = xstrdup (curve);
+    }
+  else if (prefix && *prefix && nbits)
     {
       for (i=0; i < keyalgo_strings_used; i++)
         {
