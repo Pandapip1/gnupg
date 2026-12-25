@@ -194,6 +194,11 @@ struct app_local_s {
                            because the length of an S-expression is
                            implicitly available.  */
     unsigned char keygrip_str[41]; /* The keygrip, null terminated */
+    unsigned char *mlkem_key;  /* For a Kyber key the malloced canonical
+                                  encoded S-expression of the ML-KEM
+                                  public key; NULL otherwise.  */
+    size_t mlkem_keylen;       /* The length of the above S-expression.  */
+    unsigned char mlkem_keygrip_str[41]; /* Its keygrip or empty.  */
   } pk[3];
 
   unsigned char status_indicator; /* The card status indicator.  */
@@ -294,6 +299,11 @@ struct app_local_s {
  * denotes ML-KEM-768.  */
 #define KYBER_ATTR_MLKEM_NBITS 768
 
+/* True if KEYNO holds a Kyber (ECC + ML-KEM) key.  */
+#define IS_KYBER_KEY(app,keyno)                                    \
+  ((app)->app_local->keyattr[(keyno)].key_type == KEY_TYPE_ECC     \
+   && (app)->app_local->keyattr[(keyno)].ecc.algo == PUBKEY_ALGO_KYBER)
+
 
 /***** Local prototypes  *****/
 static unsigned long convert_sig_counter_value (const unsigned char *value,
@@ -364,6 +374,21 @@ app_openpgp_manufacturer (unsigned int no)
 
 
 /* Deconstructor. */
+/* Remove the cached public key of KEYNO.  */
+static void
+clear_public_key (app_t app, int keyno)
+{
+  xfree (app->app_local->pk[keyno].key);
+  app->app_local->pk[keyno].key = NULL;
+  app->app_local->pk[keyno].keylen = 0;
+  xfree (app->app_local->pk[keyno].mlkem_key);
+  app->app_local->pk[keyno].mlkem_key = NULL;
+  app->app_local->pk[keyno].mlkem_keylen = 0;
+  *app->app_local->pk[keyno].mlkem_keygrip_str = 0;
+  app->app_local->pk[keyno].read_done = 0;
+}
+
+
 static void
 do_deinit (app_t app)
 {
@@ -379,10 +404,7 @@ do_deinit (app_t app)
         }
 
       for (i=0; i < DIM (app->app_local->pk); i++)
-        {
-          xfree (app->app_local->pk[i].key);
-          app->app_local->pk[i].read_done = 0;
-        }
+        clear_public_key (app, i);
       xfree (app->app_local);
       app->app_local = NULL;
     }
@@ -961,7 +983,7 @@ store_fpr (app_t app, int update, int keynumber, u32 timestamp,
   int i;
 
   n = 6;    /* key packet version, 4-byte timestamps, and algorithm */
-  if (algo == PUBKEY_ALGO_ECDH)
+  if (algo == PUBKEY_ALGO_ECDH || algo == PUBKEY_ALGO_KYBER)
     argc = 3;
   else
     argc = 2;
@@ -1157,6 +1179,22 @@ determine_rsa_response (app_t app, int keyno)
     + 2 /* tag+len */ + (app->app_local->keyattr[keyno].rsa.e_bits+7)/8;
 
   return size;
+}
+
+
+/* Return the maximum length of the public key data object of the
+ * Kyber key KEYNO.  */
+static int
+determine_kyber_response (app_t app, int keyno)
+{
+  unsigned int nbits;
+
+  openpgp_curve_to_oid (app->app_local->keyattr[keyno].ecc.curve,
+                        &nbits, NULL, -1);
+
+  return 2 + 3 /* header */
+    + 1 + 2 /* tag+len */ + 1 + 2 * ((nbits+7)/8) /* uncompressed point */
+    + 1 + 3 /* tag+len */ + GCRY_KEM_MLKEM768_PUBKEY_LEN;
 }
 
 
@@ -1797,15 +1835,21 @@ ecdh_params (const char *curve)
     return (const unsigned char*)"\x03\x01\x0a\x09";
 }
 
+/* Parse the ECC public key of KEYNO from DATA and store it at R_SEXP.
+ * For a Kyber key the ML-KEM public key is stored at R_SEXP2.  */
 static gpg_error_t
 ecc_read_pubkey (app_t app, ctrl_t ctrl, int meta_update,
                  u32 created_at, int keyno,
-                 const unsigned char *data, size_t datalen, gcry_sexp_t *r_sexp)
+                 const unsigned char *data, size_t datalen,
+                 gcry_sexp_t *r_sexp, gcry_sexp_t *r_sexp2)
 {
   gpg_error_t err;
   unsigned char *qbuf = NULL;
   const unsigned char *ecc_q;
   size_t ecc_q_len;
+  const unsigned char *mlkem_pk = NULL;
+  size_t mlkem_pk_len = 0;
+  unsigned char *mlkem_buf = NULL;
   gcry_mpi_t oid = NULL;
   int n;
   const char *curve;
@@ -1820,6 +1864,16 @@ ecc_read_pubkey (app_t app, ctrl_t ctrl, int meta_update,
     {
       log_error (_("response does not contain the EC public key\n"));
       return gpg_error (GPG_ERR_CARD);
+    }
+
+  if (IS_KYBER_KEY (app, keyno))
+    {
+      mlkem_pk = find_tlv (data, datalen, 0x0087, &mlkem_pk_len);
+      if (!mlkem_pk || mlkem_pk_len != GCRY_KEM_MLKEM768_PUBKEY_LEN)
+        {
+          log_error ("response does not contain the ML-KEM public key\n");
+          return gpg_error (GPG_ERR_CARD);
+        }
     }
 
   curve = app->app_local->keyattr[keyno].ecc.curve;
@@ -1858,7 +1912,7 @@ ecc_read_pubkey (app_t app, ctrl_t ctrl, int meta_update,
     }
 
   algo = app->app_local->keyattr[keyno].ecc.algo;
-  if (keyno == 1)
+  if (keyno == 1 && !mlkem_pk)
     {
       if (ctrl)
         send_key_data (ctrl, "kdf/kek", ecdh_params (curve), (size_t)4);
@@ -1872,9 +1926,25 @@ ecc_read_pubkey (app_t app, ctrl_t ctrl, int meta_update,
        * fingerprint.  This might return a wrong fingerprint if
        * CREATED_AT is not set or the ECDH params do not match the
        * current defaults. */
-      err = store_fpr (app, meta_update, keyno,
-                       created_at, fprbuf, algo, oidbuf, oid_len,
-                       qbuf, ecc_q_len, ecdh_params (curve), (size_t)4);
+      if (mlkem_pk)
+        {
+          /* The Kyber key is stored with a four-octet count.  */
+          mlkem_buf = xtrymalloc (4 + mlkem_pk_len);
+          if (!mlkem_buf)
+            {
+              err = gpg_error_from_syserror ();
+              goto leave;
+            }
+          ulongtobuf (mlkem_buf, mlkem_pk_len);
+          memcpy (mlkem_buf + 4, mlkem_pk, mlkem_pk_len);
+          err = store_fpr (app, meta_update, keyno,
+                           created_at, fprbuf, algo, oidbuf, oid_len,
+                           qbuf, ecc_q_len, mlkem_buf, 4 + mlkem_pk_len);
+        }
+      else
+        err = store_fpr (app, meta_update, keyno,
+                         created_at, fprbuf, algo, oidbuf, oid_len,
+                         qbuf, ecc_q_len, ecdh_params (curve), (size_t)4);
       if (err)
         goto leave;
 
@@ -1891,9 +1961,20 @@ ecc_read_pubkey (app_t app, ctrl_t ctrl, int meta_update,
   err = gcry_sexp_build (r_sexp, NULL, format,
                          app->app_local->keyattr[keyno].ecc.curve,
                          (int)ecc_q_len, qbuf);
+  if (!err && mlkem_pk)
+    {
+      err = gcry_sexp_build (r_sexp2, NULL, "(public-key(kyber768(p%b)))",
+                             (int)mlkem_pk_len, mlkem_pk);
+      if (err)
+        {
+          gcry_sexp_release (*r_sexp);
+          *r_sexp = NULL;
+        }
+    }
  leave:
   gcry_mpi_release (oid);
   xfree (qbuf);
+  xfree (mlkem_buf);
   return err;
 }
 
@@ -1911,6 +1992,37 @@ store_keygrip (app_t app, int keyno)
     return err;
 
   bin2hex (grip, 20, app->app_local->pk[keyno].keygrip_str);
+
+  if (app->app_local->pk[keyno].mlkem_key)
+    {
+      err = keygrip_from_canon_sexp (app->app_local->pk[keyno].mlkem_key,
+                                     app->app_local->pk[keyno].mlkem_keylen,
+                                     grip);
+      if (err)
+        return err;
+
+      bin2hex (grip, 20, app->app_local->pk[keyno].mlkem_keygrip_str);
+    }
+  return 0;
+}
+
+
+/* Return S_PKEY as a malloced canonical S-expression at R_BUF with
+ * its length at R_BUFLEN.  */
+static gpg_error_t
+canon_sexp_from_sexp (gcry_sexp_t s_pkey,
+                      unsigned char **r_buf, size_t *r_buflen)
+{
+  size_t len;
+
+  len = gcry_sexp_sprint (s_pkey, GCRYSEXP_FMT_CANON, NULL, 0);
+  *r_buf = xtrymalloc (len);
+  if (!*r_buf)
+    return gpg_error_from_syserror ();
+
+  gcry_sexp_sprint (s_pkey, GCRYSEXP_FMT_CANON, *r_buf, len);
+  /* Decrement for trailing '\0' */
+  *r_buflen = len - 1;
   return 0;
 }
 
@@ -1931,6 +2043,7 @@ read_public_key (app_t app, ctrl_t ctrl, int meta_update,
   const unsigned char *data;
   size_t datalen;
   gcry_sexp_t s_pkey = NULL;
+  gcry_sexp_t s_pkey2 = NULL;
 
   data = find_tlv (buffer, buflen, 0x7F49, &datalen);
   if (!data)
@@ -1944,34 +2057,23 @@ read_public_key (app_t app, ctrl_t ctrl, int meta_update,
                            data, datalen, &s_pkey);
   else if (app->app_local->keyattr[keyno].key_type == KEY_TYPE_ECC)
     err = ecc_read_pubkey (app, ctrl, meta_update, created_at, keyno,
-                           data, datalen, &s_pkey);
+                           data, datalen, &s_pkey, &s_pkey2);
   else
     err = gpg_error (GPG_ERR_NOT_IMPLEMENTED);
 
   if (!err)
-    {
-      unsigned char *keybuf;
-      size_t len;
+    err = canon_sexp_from_sexp (s_pkey, &app->app_local->pk[keyno].key,
+                                &app->app_local->pk[keyno].keylen);
+  if (!err && s_pkey2)
+    err = canon_sexp_from_sexp (s_pkey2, &app->app_local->pk[keyno].mlkem_key,
+                                &app->app_local->pk[keyno].mlkem_keylen);
+  if (!err)
+    err = store_keygrip (app, keyno);
+  if (err)
+    clear_public_key (app, keyno);
 
-      len = gcry_sexp_sprint (s_pkey, GCRYSEXP_FMT_CANON, NULL, 0);
-      keybuf = xtrymalloc (len);
-      if (!keybuf)
-        {
-          err = gpg_error_from_syserror ();
-          gcry_sexp_release (s_pkey);
-          return err;
-        }
-
-      gcry_sexp_sprint (s_pkey, GCRYSEXP_FMT_CANON, keybuf, len);
-      gcry_sexp_release (s_pkey);
-
-      app->app_local->pk[keyno].key = keybuf;
-      /* Decrement for trailing '\0' */
-      app->app_local->pk[keyno].keylen = len - 1;
-
-      err = store_keygrip (app, keyno);
-    }
-
+  gcry_sexp_release (s_pkey);
+  gcry_sexp_release (s_pkey2);
   return err;
 }
 
@@ -2006,9 +2108,7 @@ get_public_key (app_t app, int keyno)
   if (app->app_local->pk[keyno].read_done)
     return 0;
 
-  xfree (app->app_local->pk[keyno].key);
-  app->app_local->pk[keyno].key = NULL;
-  app->app_local->pk[keyno].keylen = 0;
+  clear_public_key (app, keyno);
 
   m = e = NULL; /* (avoid cc warning) */
 
@@ -2023,6 +2123,11 @@ get_public_key (app_t app, int keyno)
         {
           exmode = 1;    /* Use extended length.  */
           le_value = determine_rsa_response (app, keyno);
+        }
+      else if (app->app_local->cardcap.ext_lc_le && IS_KYBER_KEY (app, keyno))
+        {
+          exmode = 1;    /* Use extended length.  */
+          le_value = determine_kyber_response (app, keyno);
         }
       else
         {
@@ -2156,8 +2261,38 @@ get_usage_string (int keyno)
 }
 
 
+/* Send a KEYPAIRINFO line for the canonical S-expression KEY of
+ * KEYLEN with the keygrip KEYGRIP_STR and the reference KEYREF.  */
+static gpg_error_t
+send_one_keypair_info (ctrl_t ctrl, const unsigned char *key, size_t keylen,
+                       const unsigned char *keygrip_str, const char *keyref,
+                       const char *usage, u32 fprtime)
+{
+  gpg_error_t err;
+  gcry_sexp_t s_pkey;
+  char *algostr;
+
+  if (gcry_sexp_new (&s_pkey, key, keylen, 0))
+    algostr = xtrystrdup ("?");
+  else
+    {
+      algostr = pubkey_algo_string (s_pkey, NULL);
+      gcry_sexp_release (s_pkey);
+    }
+  if (!algostr)
+    return gpg_error_from_syserror ();
+
+  err = send_status_printf (ctrl, "KEYPAIRINFO", "%s %s %s %lu %s",
+                            keygrip_str, keyref, usage,
+                            (unsigned long)fprtime, algostr);
+  xfree (algostr);
+  return err;
+}
+
+
 /* Send the KEYPAIRINFO back. KEY needs to be in the range [1,3].
-   This is used by the LEARN command. */
+   This is used by the LEARN command.  For a Kyber key a second line
+   is sent for the ML-KEM key; its keyref is its keygrip.  */
 static gpg_error_t
 send_keypair_info (app_t app, ctrl_t ctrl, int key)
 {
@@ -2165,7 +2300,7 @@ send_keypair_info (app_t app, ctrl_t ctrl, int key)
   gpg_error_t err = 0;
   const char *usage;
   u32 fprtime;
-  char *algostr = NULL;
+  char keyref[20];
 
   err = get_public_key (app, keyno);
   if (err)
@@ -2180,29 +2315,20 @@ send_keypair_info (app_t app, ctrl_t ctrl, int key)
   if (retrieve_fprtime_from_card (app, keyno, &fprtime))
     fprtime = 0;
 
-  {
-    gcry_sexp_t s_pkey;
-    if (gcry_sexp_new (&s_pkey, app->app_local->pk[keyno].key,
-                       app->app_local->pk[keyno].keylen, 0))
-      algostr = xtrystrdup ("?");
-    else
-      {
-        algostr = pubkey_algo_string (s_pkey, NULL);
-        gcry_sexp_release (s_pkey);
-      }
-  }
-  if (!algostr)
-    {
-      err = gpg_error_from_syserror ();
-      goto leave;
-    }
-
-  err = send_status_printf (ctrl, "KEYPAIRINFO", "%s OPENPGP.%d %s %lu %s",
-                            app->app_local->pk[keyno].keygrip_str,
-                            keyno+1, usage, (unsigned long)fprtime, algostr);
+  snprintf (keyref, sizeof keyref, "OPENPGP.%d", keyno+1);
+  err = send_one_keypair_info (ctrl, app->app_local->pk[keyno].key,
+                               app->app_local->pk[keyno].keylen,
+                               app->app_local->pk[keyno].keygrip_str,
+                               keyref, usage, fprtime);
+  if (!err && app->app_local->pk[keyno].mlkem_key)
+    err = send_one_keypair_info
+      (ctrl, app->app_local->pk[keyno].mlkem_key,
+       app->app_local->pk[keyno].mlkem_keylen,
+       app->app_local->pk[keyno].mlkem_keygrip_str,
+       (const char *)app->app_local->pk[keyno].mlkem_keygrip_str,
+       usage, fprtime);
 
  leave:
-  xfree (algostr);
   return err;
 }
 
@@ -2297,16 +2423,21 @@ do_readkey (app_t app, ctrl_t ctrl, const char *keyid, unsigned int flags,
   gpg_error_t err;
   int keyno;
   unsigned char *buf;
+  size_t buflen;
+  int mlkem = 0;
 
   if (strlen (keyid) == 40)
     {
-      const unsigned char *keygrip_str;
-
       for (keyno = 0; keyno < 3; keyno++)
         {
-          keygrip_str = app->app_local->pk[keyno].keygrip_str;
-          if (!strncmp (keygrip_str, keyid, 40))
+          if (!strncmp (app->app_local->pk[keyno].keygrip_str, keyid, 40))
             break;
+          if (!strncmp (app->app_local->pk[keyno].mlkem_keygrip_str,
+                        keyid, 40))
+            {
+              mlkem = 1;
+              break;
+            }
         }
 
       if (keyno >= 3)
@@ -2325,7 +2456,16 @@ do_readkey (app_t app, ctrl_t ctrl, const char *keyid, unsigned int flags,
   if (err)
     return err;
 
-  buf = app->app_local->pk[keyno].key;
+  if (mlkem)
+    {
+      buf = app->app_local->pk[keyno].mlkem_key;
+      buflen = app->app_local->pk[keyno].mlkem_keylen;
+    }
+  else
+    {
+      buf = app->app_local->pk[keyno].key;
+      buflen = app->app_local->pk[keyno].keylen;
+    }
   if (!buf)
     return gpg_error (GPG_ERR_NO_PUBKEY);
 
@@ -2338,7 +2478,7 @@ do_readkey (app_t app, ctrl_t ctrl, const char *keyid, unsigned int flags,
 
   if (pk && pklen)
     {
-      *pklen = app->app_local->pk[keyno].keylen;
+      *pklen = buflen;
       *pk = xtrymalloc (*pklen);
       if (!*pk)
         {
@@ -4624,10 +4764,7 @@ rsa_writekey (app_t app, ctrl_t ctrl, int keyno,
     }
 
   /* We need to remove the cached public key.  */
-  xfree (app->app_local->pk[keyno].key);
-  app->app_local->pk[keyno].key = NULL;
-  app->app_local->pk[keyno].keylen = 0;
-  app->app_local->pk[keyno].read_done = 0;
+  clear_public_key (app, keyno);
 
 
   if (app->app_local->extcap.is_v2)
@@ -5001,10 +5138,7 @@ ecc_writekey (app_t app, ctrl_t ctrl, int keyno,
     log_info ("ECC private key size is %u bytes\n", (unsigned int)ecc_d_len);
 
   /* We need to remove the cached public key.  */
-  xfree (app->app_local->pk[keyno].key);
-  app->app_local->pk[keyno].key = NULL;
-  app->app_local->pk[keyno].keylen = 0;
-  app->app_local->pk[keyno].read_done = 0;
+  clear_public_key (app, keyno);
 
   if (app->app_local->extcap.is_v2)
     {
@@ -5187,10 +5321,7 @@ do_genkey (app_t app, ctrl_t ctrl,  const char *keyref, const char *keyalgo,
   flush_cache (app);
 
   /* Obviously we need to remove the cached public key.  */
-  xfree (app->app_local->pk[keyno].key);
-  app->app_local->pk[keyno].key = NULL;
-  app->app_local->pk[keyno].keylen = 0;
-  app->app_local->pk[keyno].read_done = 0;
+  clear_public_key (app, keyno);
 
   /* Check whether a key already exists.  */
   err = does_key_exist (app, keyno, 1, force);
@@ -5229,6 +5360,11 @@ do_genkey (app_t app, ctrl_t ctrl,  const char *keyref, const char *keyalgo,
              value and thus can't create an overflow on a 32 bit
              system.  */
         }
+    }
+  else if (app->app_local->cardcap.ext_lc_le && IS_KYBER_KEY (app, keyno))
+    {
+      exmode = 1;    /* Use extended length w/o a limit.  */
+      le_value = determine_kyber_response (app, keyno);
     }
 
   /* Prepare for key generation by verifying the Admin PIN.  */
@@ -6169,18 +6305,24 @@ do_check_pin (app_t app, ctrl_t ctrl, const char *keyidstr)
 }
 
 
+/* Send the KEYINFO for key I.  WHICH is 0 for its key, 1 for its
+ * ML-KEM key, and -1 for both.  */
 static void
 send_keyinfo_if_available (app_t app, ctrl_t ctrl, char *serial,
-                           int data, int i)
+                           int data, int i, int which)
 {
   char idbuf[50];
   const char *usage = get_usage_string (i);
+  const char *mlkem_grip = (const char *)app->app_local->pk[i].mlkem_keygrip_str;
 
   if (app->app_local->pk[i].read_done)
     {
       sprintf (idbuf, "OPENPGP.%d", i+1);
-      send_keyinfo (ctrl, data,
-                    app->app_local->pk[i].keygrip_str, serial, idbuf, usage);
+      if (which <= 0)
+        send_keyinfo (ctrl, data,
+                      app->app_local->pk[i].keygrip_str, serial, idbuf, usage);
+      if (which != 0 && *mlkem_grip)
+        send_keyinfo (ctrl, data, mlkem_grip, serial, mlkem_grip, usage);
     }
 }
 
@@ -6201,7 +6343,9 @@ do_with_keygrip (app_t app, ctrl_t ctrl, int action, const char *keygrip_str,
 
       for (i = 0; i < 3; i++)
         if (app->app_local->pk[i].read_done
-            && !strcmp (keygrip_str, app->app_local->pk[i].keygrip_str))
+            && (!strcmp (keygrip_str, app->app_local->pk[i].keygrip_str)
+                || !strcmp (keygrip_str,
+                            app->app_local->pk[i].mlkem_keygrip_str)))
           return 0; /* Found */
     }
   else
@@ -6214,7 +6358,7 @@ do_with_keygrip (app_t app, ctrl_t ctrl, int action, const char *keygrip_str,
           if (capability == 0)
             {
               for (i = 0; i < 3; i++)
-                send_keyinfo_if_available (app, ctrl, serial, data, i);
+                send_keyinfo_if_available (app, ctrl, serial, data, i, -1);
             }
           else
             {
@@ -6227,7 +6371,7 @@ do_with_keygrip (app_t app, ctrl_t ctrl, int action, const char *keygrip_str,
               else
                 i = -1;
               if (i >= 0)
-                send_keyinfo_if_available (app, ctrl, serial, data, i);
+                send_keyinfo_if_available (app, ctrl, serial, data, i, -1);
             }
 
           xfree (serial);
@@ -6240,12 +6384,19 @@ do_with_keygrip (app_t app, ctrl_t ctrl, int action, const char *keygrip_str,
       else
         {
           for (i = 0; i < 3; i++)
-            if (!strcmp (keygrip_str, app->app_local->pk[i].keygrip_str))
-              {
-                send_keyinfo_if_available (app, ctrl, serial, data, i);
-                xfree (serial);
-                return 0;
-              }
+            {
+              int mlkem = !strcmp (keygrip_str,
+                                   app->app_local->pk[i].mlkem_keygrip_str);
+
+              if (mlkem
+                  || !strcmp (keygrip_str, app->app_local->pk[i].keygrip_str))
+                {
+                  send_keyinfo_if_available (app, ctrl, serial, data, i,
+                                             mlkem);
+                  xfree (serial);
+                  return 0;
+                }
+            }
           xfree (serial);
         }
     }
