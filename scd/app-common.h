@@ -119,7 +119,7 @@ struct card_ctx_s {
   /* Various flags.  */
   unsigned int reset_requested:1;
   unsigned int periodical_check_needed:1;
-  unsigned int maybe_check_aid:1;
+  unsigned int need_reselect:1;  /* Re-select the app before its next use. */
 };
 
 
@@ -195,8 +195,6 @@ struct app_ctx_s {
                       void *pincb_arg);
     gpg_error_t (*with_keygrip) (app_t app, ctrl_t ctrl, int action,
                                  const char *keygrip_str, int capability);
-    gpg_error_t (*check_aid) (app_t app, ctrl_t ctrl,
-                              const unsigned char *aid, size_t aidlen);
   } fnc;
 };
 

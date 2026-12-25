@@ -6490,47 +6490,58 @@ do_prep_reselect (app_t app, ctrl_t ctrl)
 }
 
 
-/* Reselect the application.  This is used by cards which support
- * on-the-fly switching between applications.  */
-static gpg_error_t
-do_reselect (app_t app, ctrl_t ctrl)
+/* Return true if the card reports CHVNO as verified.  VERIFY
+ * without data returns the access status only since version 3.1 of
+ * the specification.  */
+static int
+chv_verified (app_t app, int chvno)
 {
-  gpg_error_t err;
-
-  (void)ctrl;
-
-  /* An extra check which should not be necessary because the caller
-   * should have made sure that a re-select is only called for
-   * appropriate cards.  */
-  if (APP_CARD(app)->cardtype != CARDTYPE_YUBIKEY)
-    return gpg_error (GPG_ERR_NOT_SUPPORTED);
-
-  /* Note that the card can't cope with P2=0xCO, thus we need to pass
-   * a special flag value. */
-  err = iso7816_select_application (app_get_slot (app),
-                                    openpgp_aid, sizeof openpgp_aid, 0x0001);
-  if (!err)
-    {
-      app->did_chv1 = 0;
-      app->did_chv2 = 0;
-      app->did_chv3 = 0;
-    }
-  return err;
+  return (app->appversion >= 0x0301
+          && (iso7816_verify_status (app_get_slot (app), chvno)
+              == ISO7816_VERIFY_NOT_NEEDED));
 }
 
 
-/* Check if AID is the correct one.  */
-static gpg_error_t
-do_check_aid (app_t app, ctrl_t ctrl, const unsigned char *aid, size_t aidlen)
+/* Return true if the OpenPGP application is the selected one.  */
+static int
+is_selected (app_t app)
 {
-  (void)app;
+  unsigned char *aid;
+  size_t aidlen;
+  int selected;
+
+  if (iso7816_get_data (app_get_slot (app), 0, 0x004F, &aid, &aidlen))
+    return 0;
+  selected = (aidlen >= sizeof openpgp_aid
+              && !memcmp (aid, openpgp_aid, sizeof openpgp_aid));
+  xfree (aid);
+  return selected;
+}
+
+
+/* Reselect the application.  This is done before each use of the
+ * card because another application may have been selected in
+ * between.  The application is selected only if it is not the
+ * selected one, because some cards reset the PIN status on any
+ * SELECT.  A verified CHV is kept only if the card still reports it
+ * as verified.  */
+static gpg_error_t
+do_reselect (app_t app, ctrl_t ctrl)
+{
+  gpg_error_t err = 0;
+
   (void)ctrl;
 
-  if (aidlen >= sizeof openpgp_aid
-      && memcmp (aid, openpgp_aid, sizeof openpgp_aid) == 0)
-    return 0;
-
-  return gpg_error (GPG_ERR_WRONG_CARD);
+  /* Note that the card can't cope with P2=0xCO, thus we need to pass
+   * a special flag value. */
+  if (!is_selected (app))
+    err = iso7816_select_application (app_get_slot (app),
+                                      openpgp_aid, sizeof openpgp_aid,
+                                      0x0001);
+  app->did_chv1 = !err && app->did_chv1 && chv_verified (app, 0x81);
+  app->did_chv2 = !err && app->did_chv2 && chv_verified (app, 0x82);
+  app->did_chv3 = !err && app->did_chv3 && chv_verified (app, 0x83);
+  return err;
 }
 
 
@@ -6728,7 +6739,6 @@ app_select_openpgp (app_t app)
       app->fnc.change_pin = do_change_pin;
       app->fnc.check_pin = do_check_pin;
       app->fnc.with_keygrip = do_with_keygrip;
-      app->fnc.check_aid = do_check_aid;
    }
 
 leave:

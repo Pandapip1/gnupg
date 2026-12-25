@@ -312,6 +312,7 @@ lock_card (card_t card, ctrl_t ctrl)
   apdu_set_progress_cb (card->slot, print_progress_line, ctrl);
   apdu_set_prompt_cb (card->slot, popup_prompt, ctrl);
   apdu_begin_transaction (card->slot);
+  card->need_reselect = !!(card->app && card->app->fnc.reselect);
 
   return 0;
 }
@@ -1367,11 +1368,11 @@ do_with_keygrip (ctrl_t ctrl, int action, const char *keygrip_str,
 
           /* Note that we need to do a re-select even for the current
            * app because the last selected application (e.g. after
-           * init) might be a different one and we do not run
-           * maybe_switch_app here.  Of course we we do this only iff
-           * we have an additional app. */
-          if (c->app->next)
+           * init or by another client) might be a different one and
+           * we do not run maybe_switch_app here.  */
+          if (c->app->next || c->need_reselect)
             {
+              c->need_reselect = 0;
               if (run_reselect (ctrl, c, a, a_prev))
                 continue;
             }
@@ -1734,50 +1735,6 @@ run_reselect (ctrl_t ctrl, card_t c, app_t a, app_t a_prev)
 }
 
 
-/*
- * Check external interference before each use of the application on
- * card.  Returns -1 when detecting some external interference.
- * Returns 0 if not.
- *
- * Note: This kind of detection can't be perfect.  At most, it may be
- * possibly useful kludge, in some limited situations.
- */
-static int
-check_external_interference (app_t app, ctrl_t ctrl)
-{
-  /*
-   * Only when a user is using Yubikey with pcsc-shared configuration,
-   * we need this detection.  Otherwise, the card/token is under full
-   * control of scdaemon, there's no problem at all.  However, if the
-   * APDU command has been used we better also check whether the AID
-   * is still valid.
-   */
-  if (app && app->card && app->card->maybe_check_aid)
-    app->card->maybe_check_aid = 0;
-  else if (!opt.pcsc_shared || app->card->cardtype != CARDTYPE_YUBIKEY)
-    return 0;
-
-  if (app->fnc.check_aid)
-    {
-      unsigned char *aid;
-      size_t aidlen;
-      gpg_error_t err;
-      int slot = app_get_slot (app);
-
-      err = iso7816_get_data (slot, 0, 0x004F, &aid, &aidlen);
-      if (err)
-        return -1;
-
-      err = app->fnc.check_aid (app, ctrl, aid, aidlen);
-      xfree (aid);
-      if (err)
-        return -1;
-    }
-
-  return 0;
-}
-
-
 /* Check that the card has been initialized and whether we need to
  * switch to another application on the same card.  Switching means
  * that the new active app will be moved to the head of the list at
@@ -1793,17 +1750,12 @@ maybe_switch_app (ctrl_t ctrl, card_t card, const char *keyref)
   if (!card->app)
     return gpg_error (GPG_ERR_CARD_NOT_INITIALIZED);
 
-  if (card->maybe_check_aid && card->app->fnc.reselect
-      && check_external_interference (card->app, ctrl))
+  if (card->need_reselect)
     {
-      if (DBG_APP)
-        log_debug ("slot %d, app %s: forced re-select due to direct APDU use\n",
-                   card->slot, xstrapptype (card->app));
-      err = card->app->fnc.reselect (card->app, ctrl);
+      card->need_reselect = 0;
+      err = run_reselect (ctrl, card, card->app, NULL);
       if (err)
-        log_error ("slot %d, app %s: forced re-select failed: %s - ignored\n",
-                   card->slot, xstrapptype (card->app), gpg_strerror (err));
-      err = 0;
+        return err;
     }
 
   if (!ctrl->current_apptype)
@@ -1847,8 +1799,7 @@ maybe_switch_app (ctrl_t ctrl, card_t card, const char *keyref)
             if (app->apptype == apptype)
               break;
           if (!app_prev && ctrl->current_apptype == card->app->apptype)
-            if (check_external_interference (app, ctrl) == 0)
-              return 0;  /* Already the first app - no need to switch.  */
+            return 0;  /* Already the first app - no need to switch.  */
         }
       else if (strlen (keyref) == 40)
         {
@@ -1861,8 +1812,7 @@ maybe_switch_app (ctrl_t ctrl, card_t card, const char *keyref)
                                            KEYGRIP_ACTION_LOOKUP, keyref, 0))
               break;
           if (!app_prev && ctrl->current_apptype == card->app->apptype)
-            if (check_external_interference (app, ctrl) == 0)
-              return 0;   /* Already the first app - no need to switch.  */
+            return 0;   /* Already the first app - no need to switch.  */
         }
     }
 

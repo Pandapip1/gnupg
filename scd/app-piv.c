@@ -3595,8 +3595,27 @@ do_prep_reselect (app_t app, ctrl_t ctrl)
 }
 
 
-/* Reselect the application.  This is used by cards which support
- * on-the-fly switching between applications.  */
+/* Return true if the PIV application is the selected one.  */
+static int
+is_selected (app_t app)
+{
+  unsigned char *aid;
+  size_t aidlen;
+  int selected;
+
+  if (iso7816_get_data (app_get_slot (app), 0, 0x004F, &aid, &aidlen))
+    return 0;
+  selected = (aidlen >= sizeof piv_aid
+              && !memcmp (aid, piv_aid, sizeof piv_aid));
+  xfree (aid);
+  return selected;
+}
+
+
+/* Reselect the application.  This is done before each use of the
+ * card because another application may have been selected in
+ * between.  The application is selected only if it is not the
+ * selected one.  */
 static gpg_error_t
 do_reselect (app_t app, ctrl_t ctrl)
 {
@@ -3604,30 +3623,12 @@ do_reselect (app_t app, ctrl_t ctrl)
 
   (void)ctrl;
 
-  /* An extra check which should not be necessary because the caller
-   * should have made sure that a re-select is only called for
-   * appropriate cards.  */
-  if (!app->app_local->flags.yubikey)
-    return gpg_error (GPG_ERR_NOT_SUPPORTED);
+  if (is_selected (app))
+    return 0;
 
   err = iso7816_select_application (app_get_slot (app),
                                     piv_aid, sizeof piv_aid, 0x0001);
   return err;
-}
-
-
-/* Check if AID is the correct one.  */
-static gpg_error_t
-do_check_aid (app_t app, ctrl_t ctrl, const unsigned char *aid, size_t aidlen)
-{
-  (void)app;
-  (void)ctrl;
-
-  if (aidlen >= sizeof piv_aid
-      && memcmp (aid, piv_aid, sizeof piv_aid) == 0)
-    return 0;
-
-  return gpg_error (GPG_ERR_WRONG_CARD);
 }
 
 
@@ -3786,7 +3787,6 @@ app_select_piv (app_t app)
   app->fnc.change_pin = do_change_chv;
   app->fnc.check_pin = do_check_chv;
   app->fnc.with_keygrip = do_with_keygrip;
-  app->fnc.check_aid = do_check_aid;
 
 
 leave:
