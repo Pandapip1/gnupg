@@ -716,7 +716,7 @@ learn_status_cb (void *opaque, const char *line)
       if (algo == PUBKEY_ALGO_RSA)
         parm->key_attr[keyno].nbits = strtoul (line+n+3, NULL, 10);
       else if (algo == PUBKEY_ALGO_ECDH || algo == PUBKEY_ALGO_ECDSA
-               || algo == PUBKEY_ALGO_EDDSA)
+               || algo == PUBKEY_ALGO_EDDSA || algo == PUBKEY_ALGO_KYBER)
         parm->key_attr[keyno].curve = openpgp_is_curve_supported (line + n,
                                                                   NULL, NULL);
     }

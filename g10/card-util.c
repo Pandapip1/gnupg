@@ -517,7 +517,8 @@ current_card_status (ctrl_t ctrl, estream_t fp,
                       info.key_attr[i].algo, info.key_attr[i].nbits);
         else if (info.key_attr[i].algo == PUBKEY_ALGO_ECDH
                  || info.key_attr[i].algo == PUBKEY_ALGO_ECDSA
-                 || info.key_attr[i].algo == PUBKEY_ALGO_EDDSA)
+                 || info.key_attr[i].algo == PUBKEY_ALGO_EDDSA
+                 || info.key_attr[i].algo == PUBKEY_ALGO_KYBER)
           es_fprintf (fp, "keyattr:%d:%d:%s:\n", i+1,
                       info.key_attr[i].algo, info.key_attr[i].curve);
       es_fprintf (fp, "maxpinlen:%d:%d:%d:\n",
@@ -638,6 +639,15 @@ current_card_status (ctrl_t ctrl, estream_t fp,
                 if (info.key_attr[i].curve)
                   curve_for_print = openpgp_oid_or_name_to_curve (info.key_attr[i].curve, 0);
                 tty_fprintf (fp, " %s", curve_for_print);
+              }
+            else if (info.key_attr[i].algo == PUBKEY_ALGO_KYBER)
+              {
+                /* The card attribute for Kyber denotes ML-KEM-768.  */
+                tty_fprintf (fp, " %s",
+                             info.key_attr[i].curve
+                             ? get_keyalgo_string (GCRY_PK_KEM, 768,
+                                                   info.key_attr[i].curve)
+                             : "?");
               }
           tty_fprintf (fp, "\n");
         }

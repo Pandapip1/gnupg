@@ -195,9 +195,10 @@ static gpg_error_t parse_algo_usage_expire (ctrl_t ctrl, int for_subkey,
 static void do_generate_keypair (ctrl_t ctrl, struct para_data_s *para,
                                  struct output_control_s *outctrl, int card );
 static int write_keyblock (iobuf_t out, kbnode_t node);
-static gpg_error_t gen_card_key (int keyno, int algo, int is_primary,
-                                 kbnode_t pub_root, u32 *timestamp,
-                                 u32 expireval, int *keygen_flags);
+static gpg_error_t gen_card_key (ctrl_t ctrl, int keyno, int algo,
+                                 int is_primary, kbnode_t pub_root,
+                                 u32 *timestamp, u32 expireval,
+                                 int *keygen_flags);
 static unsigned int get_keysize_range (int algo,
                                        unsigned int *min, unsigned int *max);
 static void do_add_notation (PKT_signature *sig,
@@ -6748,7 +6749,7 @@ do_generate_keypair (ctrl_t ctrl, struct para_data_s *para,
                      &cache_nonce, NULL,
                      NULL, NULL);
   else
-    err = gen_card_key (1, algo,
+    err = gen_card_key (ctrl, 1, algo,
                         1, pub_root, &keytimestamp,
                         expire, &keygen_flags);
 
@@ -6792,7 +6793,7 @@ do_generate_keypair (ctrl_t ctrl, struct para_data_s *para,
 
   if (!err && card && get_parameter (para, pAUTHKEYTYPE))
     {
-      err = gen_card_key (3, get_parameter_algo (ctrl, para,
+      err = gen_card_key (ctrl, 3, get_parameter_algo (ctrl, para,
                                                  pAUTHKEYTYPE, NULL ),
                           0, pub_root, &authkeytimestamp, expire,
                           &keygen_flags);
@@ -6880,7 +6881,7 @@ do_generate_keypair (ctrl_t ctrl, struct para_data_s *para,
         }
       else
         {
-          err = gen_card_key (2, subkey_algo, 0, pub_root,
+          err = gen_card_key (ctrl, 2, subkey_algo, 0, pub_root,
                               &subkeytimestamp, expire, &keygen_flags);
         }
 
@@ -7531,7 +7532,7 @@ generate_card_subkeypair (ctrl_t ctrl, kbnode_t pub_keyblock,
 
   /* Note, that depending on the backend, the card key generation may
      update CUR_TIME.  */
-  err = gen_card_key (keyno, algo, 0, pub_keyblock, &cur_time, expire,
+  err = gen_card_key (ctrl, keyno, algo, 0, pub_keyblock, &cur_time, expire,
                       &keygen_flags);
   /* Get the pointer to the generated public subkey packet.  */
   if (!err)
@@ -7578,10 +7579,68 @@ write_keyblock( IOBUF out, KBNODE node )
 }
 
 
+#ifdef ENABLE_CARD_SUPPORT
+/* Read the ML-KEM public key of the Kyber key KEYID from the card,
+ * whose ECC public key is S_KEY.  The agent creates a shadow key for
+ * it and links it with the ECC key.  On success the ML-KEM public key
+ * is stored at R_KEY2.  */
+static gpg_error_t
+read_card_mlkem_key (ctrl_t ctrl, const char *keyid, gcry_sexp_t s_key,
+                     gcry_sexp_t *r_key2)
+{
+  gpg_error_t err;
+  keypair_info_t kpinfo, kpi;
+  unsigned char grip[KEYGRIP_LEN];
+  char hexgrip[2*KEYGRIP_LEN+1];
+  unsigned char *public;
+
+  *r_key2 = NULL;
+  if (!gcry_pk_get_keygrip (s_key, grip))
+    return gpg_error (GPG_ERR_INTERNAL);
+  bin2hex (grip, KEYGRIP_LEN, hexgrip);
+
+  err = agent_scd_keypairinfo (ctrl, keyid, &kpinfo);
+  if (err)
+    return err;
+  for (kpi = kpinfo; kpi; kpi = kpi->next)
+    if (*kpi->keygrip && strcmp (kpi->keygrip, hexgrip))
+      break;
+  if (!kpi)
+    {
+      log_error ("the card did not return the ML-KEM key of %s\n", keyid);
+      err = gpg_error (GPG_ERR_NO_PUBKEY);
+      goto leave;
+    }
+
+  err = agent_readkey (NULL, 1, kpi->keygrip, &public);
+  if (err)
+    goto leave;
+  err = gcry_sexp_sscan (r_key2, NULL, public,
+                         gcry_sexp_canon_len (public, 0, NULL, NULL));
+  xfree (public);
+  if (err)
+    goto leave;
+
+  err = agent_crosslink_keys (ctrl, hexgrip, kpi->keygrip);
+  if (err)
+    {
+      log_error ("error setting link attributes for card keys\n");
+      gcry_sexp_release (*r_key2);
+      *r_key2 = NULL;
+    }
+
+ leave:
+  free_keypair_info (kpinfo);
+  return err;
+}
+#endif /*ENABLE_CARD_SUPPORT*/
+
+
 /* Note that timestamp is an in/out arg. */
 static gpg_error_t
-gen_card_key (int keyno, int algo, int is_primary, kbnode_t pub_root,
-              u32 *timestamp, u32 expireval, int *keygen_flags)
+gen_card_key (ctrl_t ctrl, int keyno, int algo, int is_primary,
+              kbnode_t pub_root, u32 *timestamp, u32 expireval,
+              int *keygen_flags)
 {
 #ifdef ENABLE_CARD_SUPPORT
   gpg_error_t err;
@@ -7590,6 +7649,7 @@ gen_card_key (int keyno, int algo, int is_primary, kbnode_t pub_root,
   char keyid[10];
   unsigned char *public;
   gcry_sexp_t s_key;
+  gcry_sexp_t s_key2 = NULL;
 
   snprintf (keyid, DIM(keyid), "OPENPGP.%d", keyno);
 
@@ -7645,8 +7705,8 @@ gen_card_key (int keyno, int algo, int is_primary, kbnode_t pub_root,
       return err;
     }
 
-  /* Force creation of v5 keys for X448.  */
-  if (curve_is_448 (s_key))
+  /* Force creation of v5 keys for X448 and Kyber.  */
+  if (curve_is_448 (s_key) || algo == PUBKEY_ALGO_KYBER)
     *keygen_flags |= KEYGEN_FLAG_CREATE_V5_KEY;
 
   pk->version = (*keygen_flags & KEYGEN_FLAG_CREATE_V5_KEY)? 5 : 4;
@@ -7657,9 +7717,16 @@ gen_card_key (int keyno, int algo, int is_primary, kbnode_t pub_root,
            || algo == PUBKEY_ALGO_EDDSA
            || algo == PUBKEY_ALGO_ECDH )
     err = ecckey_from_sexp (pk->pkey, s_key, NULL, algo, pk->version);
+  else if (algo == PUBKEY_ALGO_KYBER)
+    {
+      err = read_card_mlkem_key (ctrl, keyid, s_key, &s_key2);
+      if (!err)
+        err = ecckey_from_sexp (pk->pkey, s_key, s_key2, algo, pk->version);
+    }
   else
     err = gpg_error (GPG_ERR_PUBKEY_ALGO);
   gcry_sexp_release (s_key);
+  gcry_sexp_release (s_key2);
 
   if (err)
     {
@@ -7679,6 +7746,7 @@ gen_card_key (int keyno, int algo, int is_primary, kbnode_t pub_root,
 
   return 0;
 #else
+  (void)ctrl;
   (void)keyno;
   (void)is_primary;
   (void)pub_root;
