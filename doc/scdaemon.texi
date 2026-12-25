@@ -252,6 +252,17 @@ driver.  The fallback mechanism worked, because scdaemon in GnuPG 2.2
 only supported a single token/reader.  To support of multiple
 tokens/readers at the same time, fallback mechanism was removed.
 
+@item --virtual-reader @var{socket}
+@opindex virtual-reader
+Also use the card served on the Unix domain @var{socket}, in addition
+to the readers found through the CCID or PC/SC driver.  The program
+listening on @var{socket} answers frames of one kind byte, a four byte
+big endian length and a payload: kind 1 resets the card and returns
+its ATR; kind 2 carries a command APDU and returns the response APDU
+including the status word.  If nothing listens on @var{socket}, the
+card is treated as absent.  This option may be given several times.
+Not available on Windows.
+
 @item --reader-port @var{number_or_string}
 @opindex reader-port
 This option may be used to specify the port of the card terminal.  A

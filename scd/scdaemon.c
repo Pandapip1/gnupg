@@ -100,6 +100,7 @@ enum cmd_and_opt_values
   opcscDriver,
   opcscShared,
   oDisableCCID,
+  oVirtualReader,
   oDisableOpenSC,
   oDisablePinpad,
   oAllowAdmin,
@@ -165,6 +166,13 @@ static gpgrt_opt_t opts[] = {
                                     "@"
 #endif
                 /* end --disable-ccid */),
+  ARGPARSE_s_s (oVirtualReader, "virtual-reader",
+#ifndef HAVE_W32_SYSTEM
+                N_("|SOCKET|also use the card served on the Unix SOCKET")
+#else
+                "@"
+#endif
+                /* end --virtual-reader */),
   ARGPARSE_s_u (oCardTimeout, "card-timeout",
                 N_("|N|disconnect the card after N seconds of inactivity")),
 
@@ -624,6 +632,9 @@ main (int argc, char **argv )
         case opcscDriver: opt.pcsc_driver = pargs.r.ret_str; break;
         case opcscShared: opt.pcsc_shared = 1; break;
         case oDisableCCID: opt.disable_ccid = 1; break;
+        case oVirtualReader:
+          add_to_strlist (&opt.virtual_readers, pargs.r.ret_str);
+          break;
         case oDisableOpenSC: break;
 
         case oDisablePinpad: opt.disable_pinpad = 1; break;

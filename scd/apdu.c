@@ -33,6 +33,10 @@
 # include <fcntl.h>
 # include <npth.h>
 #endif
+#ifndef HAVE_W32_SYSTEM
+# include <sys/socket.h>
+# include <sys/un.h>
+#endif
 
 
 /* If requested include the definitions for the remote APDU protocol
@@ -57,7 +61,22 @@ struct dev_list {
   const char *portstr;
   int idx;
   int idx_max;
+  int native_ok;            /* The CCID or PC/SC part was listed.  */
+  strlist_t next_virtual;   /* Next socket reader to try.  */
 };
+
+/* The frames of the socket reader protocol.  Each frame is a one
+   byte kind, a four byte big endian payload length and the payload.
+   A reply has the kind of its request.  A RESET request has no
+   payload; its reply carries the ATR.  An APDU request carries a
+   command APDU; its reply carries the response APDU including the
+   status word.  */
+enum socket_frame_kind
+  {
+    SOCKET_FRAME_RESET = 1,
+    SOCKET_FRAME_APDU = 2
+  };
+#define SOCKET_FRAME_HEADER_LEN 5
 
 #define MAX_READER 16 /* Number of readers we support concurrently. */
                       /* See also MAX_DEVICE in ccid-driver.c.  */
@@ -126,6 +145,9 @@ struct reader_table_s {
     rapdu_t handle;
   } rapdu;
 #endif /*USE_G10CODE_RAPDU*/
+  struct {
+    int fd;
+  } sock;
   char *rdrname;     /* Name of the connected reader or NULL if unknown. */
   unsigned int is_t0:1;     /* True if we know that we are running T=0. */
   unsigned int pinpad_varlen_supported:1;  /* True if we know that the reader
@@ -1694,6 +1716,233 @@ open_ccid_reader (struct dev_list *dl, int *r_cciderr)
 }
 #endif /* HAVE_LIBUSB */
 
+
+/*
+       Socket reader Interface
+ */
+
+#ifndef HAVE_W32_SYSTEM
+static int
+socket_write_all (int fd, const unsigned char *buffer, size_t length)
+{
+  while (length)
+    {
+      ssize_t n = npth_write (fd, buffer, length);
+
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        return -1;
+      buffer += n;
+      length -= n;
+    }
+  return 0;
+}
+
+
+static int
+socket_read_all (int fd, unsigned char *buffer, size_t length)
+{
+  while (length)
+    {
+      ssize_t n = npth_read (fd, buffer, length);
+
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        return -1;
+      buffer += n;
+      length -= n;
+    }
+  return 0;
+}
+
+
+/* Send a frame of KIND with REQUEST to the socket reader at SLOT and
+   store the reply's payload in REPLY, whose size is *REPLYLEN.  On
+   success *REPLYLEN is set to the payload length.  */
+static int
+socket_exchange (int slot, enum socket_frame_kind kind,
+                 const unsigned char *request, size_t requestlen,
+                 unsigned char *reply, size_t *replylen)
+{
+  int fd = reader_table[slot].sock.fd;
+  unsigned char header[SOCKET_FRAME_HEADER_LEN];
+  size_t length;
+
+  if (fd == -1)
+    return SW_HOST_NO_CARD;
+
+  header[0] = kind;
+  ulongtobuf (header + 1, requestlen);
+  if (socket_write_all (fd, header, sizeof header)
+      || socket_write_all (fd, request, requestlen))
+    {
+      log_error ("socket reader '%s': write failed: %s\n",
+                 reader_table[slot].rdrname, strerror (errno));
+      return SW_HOST_CARD_IO_ERROR;
+    }
+
+  if (socket_read_all (fd, header, sizeof header))
+    {
+      log_error ("socket reader '%s': read failed: %s\n",
+                 reader_table[slot].rdrname, strerror (errno));
+      return SW_HOST_CARD_IO_ERROR;
+    }
+  length = buf32_to_uint (header + 1);
+  if (header[0] != kind || length > *replylen)
+    {
+      log_error ("socket reader '%s': invalid reply (kind %d, length %zu)\n",
+                 reader_table[slot].rdrname, header[0], length);
+      return SW_HOST_CARD_IO_ERROR;
+    }
+  if (socket_read_all (fd, reply, length))
+    {
+      log_error ("socket reader '%s': read failed: %s\n",
+                 reader_table[slot].rdrname, strerror (errno));
+      return SW_HOST_CARD_IO_ERROR;
+    }
+  *replylen = length;
+  return 0;
+}
+
+
+static int
+reset_socket_reader (int slot)
+{
+  size_t atrlen = sizeof reader_table[slot].atr;
+  int sw;
+
+  reader_table[slot].atrlen = 0;
+  sw = socket_exchange (slot, SOCKET_FRAME_RESET, NULL, 0,
+                        reader_table[slot].atr, &atrlen);
+  if (!sw)
+    reader_table[slot].atrlen = atrlen;
+  return sw;
+}
+
+
+static int
+disconnect_socket_card (int slot)
+{
+  if (reader_table[slot].sock.fd != -1)
+    close (reader_table[slot].sock.fd);
+  reader_table[slot].sock.fd = -1;
+  reader_table[slot].atrlen = 0;
+  return 0;
+}
+
+
+static int
+close_socket_reader (int slot)
+{
+  return disconnect_socket_card (slot);
+}
+
+
+static int
+connect_socket_card (int slot)
+{
+  const char *path = reader_table[slot].rdrname;
+  struct sockaddr_un addr;
+  int fd;
+  int sw;
+
+  if (strlen (path) >= sizeof addr.sun_path)
+    {
+      log_error ("socket reader '%s': path too long\n", path);
+      return SW_HOST_INV_VALUE;
+    }
+  memset (&addr, 0, sizeof addr);
+  addr.sun_family = AF_UNIX;
+  strcpy (addr.sun_path, path);
+
+  fd = socket (AF_UNIX, SOCK_STREAM, 0);
+  if (fd == -1)
+    {
+      log_error ("socket reader '%s': socket failed: %s\n",
+                 path, strerror (errno));
+      return SW_HOST_GENERAL_ERROR;
+    }
+  if (npth_connect (fd, (struct sockaddr *)&addr, sizeof addr))
+    {
+      log_info ("socket reader '%s': no card: %s\n", path, strerror (errno));
+      close (fd);
+      return SW_HOST_NO_CARD;
+    }
+  reader_table[slot].sock.fd = fd;
+
+  sw = reset_socket_reader (slot);
+  if (sw)
+    disconnect_socket_card (slot);
+  return sw;
+}
+
+
+static int
+socket_get_status (int slot, unsigned int *status, int on_wire)
+{
+  (void)on_wire;
+
+  *status = (reader_table[slot].sock.fd == -1
+             ? 0 : (APDU_CARD_USABLE | APDU_CARD_PRESENT | APDU_CARD_ACTIVE));
+  return 0;
+}
+
+
+static int
+socket_send_apdu (int slot, unsigned char *apdu, size_t apdulen,
+                  unsigned char *buffer, size_t *buflen,
+                  pininfo_t *pininfo)
+{
+  (void)pininfo;
+
+  return socket_exchange (slot, SOCKET_FRAME_APDU, apdu, apdulen,
+                          buffer, buflen);
+}
+
+
+/* Open the socket reader for the Unix socket at PATH.  Returns -1 on
+   error or a slot number for the reader.  */
+static int
+open_socket_reader (const char *path)
+{
+  int slot;
+
+  slot = new_reader_slot ();
+  if (slot == -1)
+    return -1;
+
+  reader_table[slot].rdrname = xtrystrdup (path);
+  if (!reader_table[slot].rdrname)
+    {
+      log_error ("error allocating memory for reader name\n");
+      reader_table[slot].used = 0;
+      unlock_slot (slot);
+      return -1;
+    }
+
+  reader_table[slot].sock.fd = -1;
+  reader_table[slot].atrlen = 0;
+  reader_table[slot].is_t0 = 0;
+  reader_table[slot].require_get_status = 0;
+
+  reader_table[slot].connect_card = connect_socket_card;
+  reader_table[slot].disconnect_card = disconnect_socket_card;
+  reader_table[slot].close_reader = close_socket_reader;
+  reader_table[slot].reset_reader = reset_socket_reader;
+  reader_table[slot].get_status_reader = socket_get_status;
+  reader_table[slot].send_apdu_reader = socket_send_apdu;
+  reader_table[slot].check_pinpad = NULL;
+  reader_table[slot].pinpad_verify = NULL;
+  reader_table[slot].pinpad_modify = NULL;
+
+  dump_reader_status (slot);
+  unlock_slot (slot);
+  return slot;
+}
+#endif /*!HAVE_W32_SYSTEM*/
+
 #ifdef USE_G10CODE_RAPDU
 /*
      The Remote APDU Interface.
@@ -1996,8 +2245,8 @@ open_rapdu_reader (int portno,
 /*
        Driver Access
  */
-gpg_error_t
-apdu_dev_list_start (const char *portstr, struct dev_list **l_p)
+static gpg_error_t
+native_dev_list_start (const char *portstr, struct dev_list **l_p)
 {
   struct dev_list *dl = xtrymalloc (sizeof (struct dev_list));
   gpg_error_t err;
@@ -2119,8 +2368,8 @@ apdu_dev_list_start (const char *portstr, struct dev_list **l_p)
   return 0;
 }
 
-void
-apdu_dev_list_finish (struct dev_list *dl)
+static void
+native_dev_list_finish (struct dev_list *dl)
 {
 #ifdef HAVE_LIBUSB
   if (!opt.disable_ccid)
@@ -2146,8 +2395,8 @@ apdu_dev_list_finish (struct dev_list *dl)
 }
 
 
-int
-apdu_open_reader (struct dev_list *dl)
+static int
+native_open_reader (struct dev_list *dl)
 {
   int slot;
   int readerno;
@@ -2307,6 +2556,87 @@ apdu_open_reader (struct dev_list *dl)
       /* Not found.  */
       slot = -1;
     }
+
+  return slot;
+}
+
+
+/* Return true if a reader named RDRNAME is already open.  The caller
+   must hold READER_TABLE_LOCK.  */
+static int
+reader_is_open (const char *rdrname)
+{
+  int slot;
+
+  for (slot = 0; slot < MAX_READER; slot++)
+    if (reader_table[slot].used
+        && reader_table[slot].rdrname
+        && !strcmp (reader_table[slot].rdrname, rdrname))
+      return 1;
+  return 0;
+}
+
+
+/* List the CCID or PC/SC readers and the socket readers.  A failure
+   to list the former is an error only without socket readers.  */
+gpg_error_t
+apdu_dev_list_start (const char *portstr, struct dev_list **l_p)
+{
+  gpg_error_t err;
+  struct dev_list *dl;
+
+  err = native_dev_list_start (portstr, &dl);
+  if (err && !opt.virtual_readers)
+    return err;
+  if (err)
+    {
+      dl = xtrycalloc (1, sizeof *dl);
+      if (!dl)
+        return gpg_error_from_syserror ();
+      dl->portstr = portstr;
+    }
+  else
+    dl->native_ok = 1;
+  dl->next_virtual = opt.virtual_readers;
+  *l_p = dl;
+  return 0;
+}
+
+
+void
+apdu_dev_list_finish (struct dev_list *dl)
+{
+  if (dl->native_ok)
+    native_dev_list_finish (dl);
+  else
+    xfree (dl);
+}
+
+
+/* Open the next reader of DL: first the CCID or PC/SC readers, then
+   the socket readers.  Returns -1 when there are no more.  */
+int
+apdu_open_reader (struct dev_list *dl)
+{
+  int slot = dl->native_ok ? native_open_reader (dl) : -1;
+
+#ifndef HAVE_W32_SYSTEM
+  while (slot < 0 && dl->next_virtual)
+    {
+      const char *path = dl->next_virtual->d;
+      int is_open;
+
+      dl->next_virtual = dl->next_virtual->next;
+      if (dl->portstr && strncmp (path, dl->portstr, strlen (dl->portstr)))
+        continue;
+
+      npth_mutex_lock (&reader_table_lock);
+      is_open = reader_is_open (path);
+      if (!is_open)
+        slot = open_socket_reader (path);
+      npth_mutex_unlock (&reader_table_lock);
+    }
+#endif /*!HAVE_W32_SYSTEM*/
 
   return slot;
 }
