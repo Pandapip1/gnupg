@@ -499,6 +499,24 @@ test_ecc_uncompress (void)
 
 
 
+static void
+test_pubkey_algo_string (void)
+{
+  static unsigned char kyber768_p[GCRY_KEM_MLKEM768_PUBKEY_LEN];
+  gcry_sexp_t s_pkey;
+  char *name;
+
+  if (gcry_sexp_build (&s_pkey, NULL, "(public-key(kyber768(p%b)))",
+                       (int)sizeof kyber768_p, kyber768_p))
+    fail (0);
+  name = pubkey_algo_string (s_pkey, NULL);
+  if (!name || strcmp (name, "kyber768"))
+    fail (0);
+  xfree (name);
+  gcry_sexp_release (s_pkey);
+}
+
+
 int
 main (int argc, char **argv)
 {
@@ -509,6 +527,7 @@ main (int argc, char **argv)
   test_make_canon_sexp_from_rsa_pk ();
   test_cmp_canon_sexp ();
   test_ecc_uncompress ();
+  test_pubkey_algo_string ();
 
   return 0;
 }

@@ -1126,6 +1126,8 @@ pubkey_algo_string (gcry_sexp_t s_pkey, enum gcry_pk_algos *r_algoid)
       else
         result = xtryasprintf ("X_mldsa_%u", n/8);
     }
+  else if (algo == GCRY_PK_KEM)
+    result = xtrystrdup (algoname);
   else
     result = xtryasprintf ("X_algo_%d", algo);
 
