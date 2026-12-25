@@ -19,7 +19,7 @@
 ## Process this file with automake to produce Makefile.in
 
 EXTRA_DIST = ChangeLog-2011 \
-             scdaemon-w32info.rc scdaemon.w32-manifest.in
+             scdaemon-w32info.rc scdaemon.w32-manifest.in fake-pcsc.c
 
 libexec_PROGRAMS = scdaemon
 
@@ -55,3 +55,23 @@ scdaemon_LDADD = $(libcommonpth) \
         $(LIBINTL) $(DL_LIBS) $(NETLIBS) $(LIBICONV) $(resource_objs)
 
 scdaemon_DEPENDENCIES = $(resource_objs)
+
+
+if HAVE_W32_SYSTEM
+module_tests =
+fake_drivers =
+else
+module_tests = t-pcsc
+fake_drivers = fake-pcsc.so
+endif
+
+check_PROGRAMS = $(module_tests)
+check_DATA = $(fake_drivers)
+TESTS = $(module_tests)
+CLEANFILES = fake-pcsc.so
+
+t_pcsc_LDADD = $(LIBASSUAN_LIBS) $(GPG_ERROR_LIBS)
+
+fake-pcsc.so: fake-pcsc.c
+	$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(CFLAGS) \
+	  -fPIC -shared $(LDFLAGS) -o $@ $(srcdir)/fake-pcsc.c
