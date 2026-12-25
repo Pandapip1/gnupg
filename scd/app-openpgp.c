@@ -6018,6 +6018,98 @@ do_auth (app_t app, ctrl_t ctrl, const char *keyidstr,
 }
 
 
+/* Build the Cipher DO for a Kyber key from the ECC ciphertext ECC_CT
+ * and the ML-KEM ciphertext MLKEM_CT.  */
+static gpg_error_t
+build_kyber_cipher_do (const unsigned char *ecc_ct, size_t ecc_ct_len,
+                       const unsigned char *mlkem_ct, size_t mlkem_ct_len,
+                       unsigned char **r_buf, size_t *r_buflen)
+{
+  unsigned char hdr[5];
+  size_t keylen, cipherlen;
+  unsigned char *p;
+
+  keylen = (add_tlv (hdr, 0x86, ecc_ct_len) + ecc_ct_len
+            + add_tlv (hdr, 0x87, mlkem_ct_len) + mlkem_ct_len);
+  cipherlen = add_tlv (hdr, 0x7f49, keylen) + keylen;
+  *r_buflen = add_tlv (hdr, 0xa6, cipherlen) + cipherlen;
+  *r_buf = p = xtrymalloc (*r_buflen);
+  if (!p)
+    return gpg_error_from_syserror ();
+
+  p += add_tlv (p, 0xa6, cipherlen);
+  p += add_tlv (p, 0x7f49, keylen);
+  p += add_tlv (p, 0x86, ecc_ct_len);
+  memcpy (p, ecc_ct, ecc_ct_len);
+  p += ecc_ct_len;
+  p += add_tlv (p, 0x87, mlkem_ct_len);
+  memcpy (p, mlkem_ct, mlkem_ct_len);
+  return 0;
+}
+
+
+/* Return the prefix to put in front of the ECC shared secret of
+ * length LEN returned by the card for the decryption key, or 0 for
+ * none.  */
+static unsigned char
+ecc_shared_prefix (app_t app, size_t len)
+{
+  if (app->app_local->keyattr[1].ecc.flags & ECC_FLAG_DJB_TWEAK)
+    return 0x40;
+  else if (len == 56) /* It's X448 with no prefix.  */
+    return 0;
+  else if ((len % 2) == 0) /* No 0x04 -> x-coordinate only */
+    return 0x41;
+  else
+    return 0;
+}
+
+
+/* Replace the Kyber decipher response at OUTDATA by the ECC shared
+ * secret, prefixed as for ECDH, followed by the ML-KEM shared
+ * secret.  */
+static gpg_error_t
+kyber_decipher_result (app_t app, unsigned char **outdata, size_t *outdatalen)
+{
+  const unsigned char *ecc_ss, *mlkem_ss;
+  size_t ecc_ss_len, mlkem_ss_len, len;
+  unsigned char prefix;
+  unsigned char *buf, *p;
+
+  ecc_ss = find_tlv (*outdata, *outdatalen, 0x86, &ecc_ss_len);
+  mlkem_ss = find_tlv (*outdata, *outdatalen, 0x87, &mlkem_ss_len);
+  if (!ecc_ss || !mlkem_ss || mlkem_ss_len != GCRY_KEM_MLKEM768_SHARED_LEN)
+    {
+      log_error ("response does not contain the Kyber shared secrets\n");
+      wipememory (*outdata, *outdatalen);
+      xfree (*outdata);
+      *outdata = NULL;
+      *outdatalen = 0;
+      return gpg_error (GPG_ERR_CARD);
+    }
+
+  prefix = ecc_shared_prefix (app, ecc_ss_len);
+  len = !!prefix + ecc_ss_len + mlkem_ss_len;
+  p = buf = xtrymalloc_secure (len);
+  if (!buf)
+    return gpg_error_from_syserror ();
+  if (prefix)
+    *p++ = prefix;
+  memcpy (p, ecc_ss, ecc_ss_len);
+  memcpy (p + ecc_ss_len, mlkem_ss, mlkem_ss_len);
+
+  wipememory (*outdata, *outdatalen);
+  xfree (*outdata);
+  *outdata = buf;
+  *outdatalen = len;
+  return 0;
+}
+
+
+/* Decipher INDATA with the decryption key.  For a Kyber key INDATA is
+ * the ECC ciphertext followed by the ML-KEM ciphertext and the result
+ * is the ECC shared secret, prefixed as for ECDH, followed by the
+ * ML-KEM shared secret.  */
 static gpg_error_t
 do_decipher (app_t app, ctrl_t ctrl, const char *keyidstr,
              const void *indata, size_t indatalen,
@@ -6107,6 +6199,33 @@ do_decipher (app_t app, ctrl_t ctrl, const char *keyidstr,
           padind = -1;
         }
     }
+  else if (IS_KYBER_KEY (app, 1))
+    {
+      const unsigned char *ecc_ct = indata;
+      size_t ecc_ct_len;
+
+      if (indatalen <= GCRY_KEM_MLKEM768_CIPHER_LEN)
+        return gpg_error (GPG_ERR_INV_VALUE);
+      ecc_ct_len = indatalen - GCRY_KEM_MLKEM768_CIPHER_LEN;
+
+      if ((app->app_local->keyattr[1].ecc.flags & ECC_FLAG_DJB_TWEAK)
+          && ecc_ct_len > 32 && (ecc_ct_len % 2))
+        {
+          /* Skip the 0x40 prefix.  */
+          ecc_ct++;
+          ecc_ct_len--;
+        }
+
+      rc = build_kyber_cipher_do (ecc_ct, ecc_ct_len,
+                                  ecc_ct + ecc_ct_len,
+                                  GCRY_KEM_MLKEM768_CIPHER_LEN,
+                                  &fixbuf, &indatalen);
+      if (rc)
+        return rc;
+      indata = fixbuf;
+
+      padind = -1;
+    }
   else if (app->app_local->keyattr[1].key_type == KEY_TYPE_ECC)
     {
       int old_format_len = 0;
@@ -6191,7 +6310,10 @@ do_decipher (app_t app, ctrl_t ctrl, const char *keyidstr,
               && app->app_local->keyattr[1].rsa.n_bits > RSA_SMALL_SIZE_OP)))
     {
       exmode = 1;    /* Extended length w/o a limit.  */
-      le_value = app->app_local->keyattr[1].rsa.n_bits / 8;
+      if (app->app_local->keyattr[1].key_type == KEY_TYPE_RSA)
+        le_value = app->app_local->keyattr[1].rsa.n_bits / 8;
+      else
+        le_value = 0;
     }
   else if (app->app_local->cardcap.cmd_chaining && indatalen > 254)
     {
@@ -6205,16 +6327,11 @@ do_decipher (app_t app, ctrl_t ctrl, const char *keyidstr,
                          indata, indatalen, le_value, padind,
                          outdata, outdatalen);
   xfree (fixbuf);
-  if (!rc && app->app_local->keyattr[1].key_type == KEY_TYPE_ECC)
+  if (!rc && IS_KYBER_KEY (app, 1))
+    rc = kyber_decipher_result (app, outdata, outdatalen);
+  else if (!rc && app->app_local->keyattr[1].key_type == KEY_TYPE_ECC)
     {
-      unsigned char prefix = 0;
-
-      if (app->app_local->keyattr[1].ecc.flags & ECC_FLAG_DJB_TWEAK)
-        prefix = 0x40;
-      else if (*outdatalen == 56) /* It's X448 with no prefix.  */
-        ;
-      else if ((*outdatalen % 2) == 0) /* No 0x04 -> x-coordinate only */
-        prefix = 0x41;
+      unsigned char prefix = ecc_shared_prefix (app, *outdatalen);
 
       if (prefix)
         { /* Add the prefix */
