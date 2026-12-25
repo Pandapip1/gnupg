@@ -109,6 +109,7 @@ struct reader_table_s {
   int (*set_prompt_cb)(int, void (*) (void *, int), void*);
   int (*pinpad_verify)(int, int, int, int, int, pininfo_t *);
   int (*pinpad_modify)(int, int, int, int, int, pininfo_t *);
+  void (*end_transaction)(int);
 
   struct {
     ccid_driver_t handle;
@@ -121,6 +122,7 @@ struct reader_table_s {
     int pinmin;
     int pinmax;
     pcsc_dword_t current_state;
+    unsigned int in_transaction:1;
   } pcsc;
 #ifdef USE_G10CODE_RAPDU
   struct {
@@ -133,6 +135,8 @@ struct reader_table_s {
                                               supports variable length pinpad
                                               input.  */
   unsigned int require_get_status:1;
+  unsigned int want_transaction:1; /* True if commands shall be sent
+                                      in a transaction.  */
   unsigned char atr[33];
   size_t atrlen;           /* A zero length indicates that the ATR has
                               not yet been read; i.e. the card is not
@@ -469,8 +473,10 @@ new_reader_slot (void)
   reader_table[reader].set_prompt_cb = NULL;
   reader_table[reader].pinpad_verify = pcsc_pinpad_verify;
   reader_table[reader].pinpad_modify = pcsc_pinpad_modify;
+  reader_table[reader].end_transaction = NULL;
 
   reader_table[reader].is_t0 = 1;
+  reader_table[reader].want_transaction = 0;
   reader_table[reader].pinpad_varlen_supported = 0;
   reader_table[reader].require_get_status = 1;
   reader_table[reader].pcsc.verify_ioctl = 0;
@@ -478,6 +484,7 @@ new_reader_slot (void)
   reader_table[reader].pcsc.pinmin = -1;
   reader_table[reader].pcsc.pinmax = -1;
   reader_table[reader].pcsc.current_state = PCSC_STATE_UNAWARE;
+  reader_table[reader].pcsc.in_transaction = 0;
 
   return reader;
 }
@@ -756,6 +763,44 @@ pcsc_get_status (int slot, unsigned int *status, int on_wire)
 }
 
 
+/* Begin a PC/SC transaction for SLOT if requested by
+   apdu_begin_transaction and not yet done.  Returns a PC/SC error
+   code.  */
+static long
+pcsc_enter_transaction (int slot)
+{
+  long err;
+
+  if (!reader_table[slot].want_transaction
+      || reader_table[slot].pcsc.in_transaction)
+    return 0;
+
+  err = pcsc_begin_transaction (reader_table[slot].pcsc.card);
+  if (err)
+    log_error ("pcsc_begin_transaction failed: %s (0x%lx)\n",
+               pcsc_error_string (err), err);
+  else
+    reader_table[slot].pcsc.in_transaction = 1;
+  return err;
+}
+
+
+static void
+pcsc_end_transaction_reader (int slot)
+{
+  long err;
+
+  if (!reader_table[slot].pcsc.in_transaction)
+    return;
+
+  reader_table[slot].pcsc.in_transaction = 0;
+  err = pcsc_end_transaction (reader_table[slot].pcsc.card, PCSC_LEAVE_CARD);
+  if (err)
+    log_error ("pcsc_end_transaction failed: %s (0x%lx)\n",
+               pcsc_error_string (err), err);
+}
+
+
 /* Send the APDU of length APDULEN to SLOT and return a maximum of
    *BUFLEN data in BUFFER, the actual returned size will be stored at
    BUFLEN.  Returns: A status word. */
@@ -790,13 +835,17 @@ pcsc_send_apdu (int slot, unsigned char *apdu, size_t apdulen,
       send_pci.protocol = PCSC_PROTOCOL_T0;
   send_pci.pci_len = sizeof send_pci;
   recv_len = *buflen;
-  err = pcsc_transmit (reader_table[slot].pcsc.card,
-                       &send_pci, apdu, apdulen,
-                       NULL, buffer, &recv_len);
-  *buflen = recv_len;
-  if (err)
-    log_error ("pcsc_transmit failed: %s (0x%lx)\n",
-               pcsc_error_string (err), err);
+  err = pcsc_enter_transaction (slot);
+  if (!err)
+    {
+      err = pcsc_transmit (reader_table[slot].pcsc.card,
+                           &send_pci, apdu, apdulen,
+                           NULL, buffer, &recv_len);
+      *buflen = recv_len;
+      if (err)
+        log_error ("pcsc_transmit failed: %s (0x%lx)\n",
+                   pcsc_error_string (err), err);
+    }
 
   /* Handle fatal errors which require shutdown of reader.  */
   if (err == PCSC_E_NOT_TRANSACTED || err == PCSC_W_RESET_CARD
@@ -822,8 +871,10 @@ control_pcsc (int slot, pcsc_dword_t ioctl_code,
 {
   long err;
 
-  err = pcsc_control (reader_table[slot].pcsc.card, ioctl_code,
-                      cntlbuf, len, buffer, buflen? *buflen:0, buflen);
+  err = pcsc_enter_transaction (slot);
+  if (!err)
+    err = pcsc_control (reader_table[slot].pcsc.card, ioctl_code,
+                        cntlbuf, len, buffer, buflen? *buflen:0, buflen);
   if (err)
     {
       log_error ("pcsc_control failed: %s (0x%lx)\n",
@@ -941,6 +992,7 @@ disconnect_pcsc_card (int slot)
       return SW_HOST_CARD_IO_ERROR;
     }
   reader_table[slot].pcsc.card = 0;
+  reader_table[slot].pcsc.in_transaction = 0;
   return 0;
 }
 
@@ -1268,6 +1320,7 @@ open_pcsc_reader (const char *rdrname)
   reader_table[slot].get_status_reader = pcsc_get_status;
   reader_table[slot].send_apdu_reader = pcsc_send_apdu;
   reader_table[slot].dump_status_reader = dump_pcsc_reader_status;
+  reader_table[slot].end_transaction = pcsc_end_transaction_reader;
 
   dump_reader_status (slot);
   unlock_slot (slot);
@@ -2588,6 +2641,49 @@ apdu_set_prompt_cb (int slot, void (*cb) (void *, int), void *cb_arg)
     }
   else
     sw = 0;
+  return sw;
+}
+
+
+/* Request that all commands sent to the card in SLOT until the next
+   call of apdu_end_transaction are sent within one transaction, so
+   that no other application can access the card in between.  The
+   transaction is started with the first command.  */
+int
+apdu_begin_transaction (int slot)
+{
+  int sw;
+
+  if (slot < 0 || slot >= MAX_READER || !reader_table[slot].used )
+    return SW_HOST_NO_DRIVER;
+
+  sw = lock_slot (slot);
+  if (!sw)
+    {
+      reader_table[slot].want_transaction = 1;
+      unlock_slot (slot);
+    }
+  return sw;
+}
+
+
+/* End the transaction requested by apdu_begin_transaction.  */
+int
+apdu_end_transaction (int slot)
+{
+  int sw;
+
+  if (slot < 0 || slot >= MAX_READER || !reader_table[slot].used )
+    return SW_HOST_NO_DRIVER;
+
+  sw = lock_slot (slot);
+  if (!sw)
+    {
+      reader_table[slot].want_transaction = 0;
+      if (reader_table[slot].end_transaction)
+        reader_table[slot].end_transaction (slot);
+      unlock_slot (slot);
+    }
   return sw;
 }
 

@@ -132,6 +132,8 @@ int apdu_disconnect (int slot);
 int apdu_set_progress_cb (int slot, gcry_handler_progress_t cb, void *cb_arg);
 int apdu_set_prompt_cb (int slot, void (*cb) (void *, int), void *cb_arg);
 
+int apdu_begin_transaction (int slot);
+int apdu_end_transaction (int slot);
 int apdu_reset (int slot);
 int apdu_get_status (int slot, int hang, unsigned int *status);
 int apdu_check_pinpad (int slot, int command, pininfo_t *pininfo);

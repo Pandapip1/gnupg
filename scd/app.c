@@ -311,6 +311,7 @@ lock_card (card_t card, ctrl_t ctrl)
 
   apdu_set_progress_cb (card->slot, print_progress_line, ctrl);
   apdu_set_prompt_cb (card->slot, popup_prompt, ctrl);
+  apdu_begin_transaction (card->slot);
 
   return 0;
 }
@@ -320,6 +321,7 @@ lock_card (card_t card, ctrl_t ctrl)
 static void
 unlock_card (card_t card)
 {
+  apdu_end_transaction (card->slot);
   apdu_set_progress_cb (card->slot, NULL, NULL);
   apdu_set_prompt_cb (card->slot, NULL, NULL);
 
