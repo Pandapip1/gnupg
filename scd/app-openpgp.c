@@ -289,6 +289,11 @@ struct app_local_s {
 #define ECC_FLAG_DJB_TWEAK (1 << 0)
 #define ECC_FLAG_PUBKEY    (1 << 1)
 
+/* The algorithm attribute for Kyber is the algorithm id followed by
+ * the OID of the ECC curve.  It has no field for the ML-KEM size and
+ * denotes ML-KEM-768.  */
+#define KYBER_ATTR_MLKEM_NBITS 768
+
 
 /***** Local prototypes  *****/
 static unsigned long convert_sig_counter_value (const unsigned char *value,
@@ -4247,6 +4252,7 @@ change_rsa_keyattr (app_t app, ctrl_t ctrl, int keyno, unsigned int nbits)
  * contain one of the following strings:
  *       RSA: "--force <key> <algo> rsa<nbits>"
  *       ECC: "--force <key> <algo> <curvename>"
+ *     Kyber: "--force 2 8 <curvename>"
  *
  * If KEYREF and KEYALGO is given the key attribute for KEYREF are
  * changed to what is described by KEYALGO (e.g. "rsa3072", "rsa2048",
@@ -4294,6 +4300,26 @@ change_keyattr_from_string (app_t app, ctrl_t ctrl,
         {
           err = gpg_error (GPG_ERR_PUBKEY_ALGO);
           goto leave;
+        }
+      else if (!strncmp (keyalgo, "ky", 2) && digitp (keyalgo+2))
+        {
+          const char *curve;
+
+          errno = 0;
+          nbits = strtoul (keyalgo+2, &endp, 10);
+          if (errno || *endp != '_' || nbits != KYBER_ATTR_MLKEM_NBITS)
+            {
+              err = gpg_error (GPG_ERR_INV_DATA);
+              goto leave;
+            }
+          curve = openpgp_is_curve_supported (endp+1, NULL, NULL);
+          oidstr = curve? openpgp_curve_to_oid (curve, NULL, NULL, 0) : NULL;
+          if (!oidstr)
+            {
+              err = gpg_error (GPG_ERR_INV_DATA);
+              goto leave;
+            }
+          algo = PUBKEY_ALGO_KYBER;
         }
       else
         {
@@ -4346,7 +4372,7 @@ change_keyattr_from_string (app_t app, ctrl_t ctrl,
             }
         }
       else if (algo == PUBKEY_ALGO_ECDH || algo == PUBKEY_ALGO_ECDSA
-               || algo == PUBKEY_ALGO_EDDSA)
+               || algo == PUBKEY_ALGO_EDDSA || algo == PUBKEY_ALGO_KYBER)
         {
           oidstr = openpgp_curve_to_oid (string+n, NULL, NULL, 0);
           if (!oidstr)
@@ -4379,7 +4405,7 @@ change_keyattr_from_string (app_t app, ctrl_t ctrl,
         err = change_rsa_keyattr (app, ctrl, keyno, nbits);
     }
   else if (algo == PUBKEY_ALGO_ECDH || algo == PUBKEY_ALGO_ECDSA
-           || algo == PUBKEY_ALGO_EDDSA)
+           || algo == PUBKEY_ALGO_EDDSA || algo == PUBKEY_ALGO_KYBER)
     {
       gcry_mpi_t oid;
       const unsigned char *oidbuf;
@@ -4388,9 +4414,11 @@ change_keyattr_from_string (app_t app, ctrl_t ctrl,
 
       /* Check that the requested algo matches the properties of the
        * key slot.  */
-      if (keyno == 1 && algo != PUBKEY_ALGO_ECDH)
+      if (keyno == 1
+          && algo != PUBKEY_ALGO_ECDH && algo != PUBKEY_ALGO_KYBER)
         err = gpg_error (GPG_ERR_WRONG_PUBKEY_ALGO);
-      else if (keyno != 1 && algo == PUBKEY_ALGO_ECDH)
+      else if (keyno != 1
+               && (algo == PUBKEY_ALGO_ECDH || algo == PUBKEY_ALGO_KYBER))
         err = gpg_error (GPG_ERR_WRONG_PUBKEY_ALGO);
       else
         err = 0;
@@ -6365,7 +6393,7 @@ get_algorithm_attribute_string (const unsigned char *buffer,
   if (*buffer == PUBKEY_ALGO_RSA && (buflen == 5 || buflen == 6))
     nbits = (buffer[1]<<8 | buffer[2]);
   else if (*buffer == PUBKEY_ALGO_ECDH || *buffer == PUBKEY_ALGO_ECDSA
-           || *buffer == PUBKEY_ALGO_EDDSA)
+           || *buffer == PUBKEY_ALGO_EDDSA || *buffer == PUBKEY_ALGO_KYBER)
     {
       int oidlen = buflen - 1;
 
@@ -6375,6 +6403,11 @@ get_algorithm_attribute_string (const unsigned char *buffer,
         }
 
       curve = ecc_curve (buffer + 1, oidlen);
+      if (*buffer == PUBKEY_ALGO_KYBER)
+        {
+          galgo = GCRY_PK_KEM;
+          nbits = KYBER_ATTR_MLKEM_NBITS;
+        }
     }
   else if (opt.verbose)
     log_printhex (buffer, buflen, "");
@@ -6448,7 +6481,8 @@ parse_algorithm_attribute (app_t app, int keyno)
            app->app_local->keyattr[keyno].rsa.format == RSA_CRT_N?"crt+n":"?");
     }
   else if (*buffer == PUBKEY_ALGO_ECDH || *buffer == PUBKEY_ALGO_ECDSA
-           || *buffer == PUBKEY_ALGO_EDDSA)
+           || *buffer == PUBKEY_ALGO_EDDSA
+           || (*buffer == PUBKEY_ALGO_KYBER && keyno == 1))
     {
       int oidlen = buflen - 1;
 
@@ -6490,13 +6524,21 @@ parse_algorithm_attribute (app_t app, int keyno)
           if ((*buffer == PUBKEY_ALGO_EDDSA
                && !strcmp (app->app_local->keyattr[keyno].ecc.curve,
                            "Ed25519"))
-              || (*buffer == PUBKEY_ALGO_ECDH
+              || ((*buffer == PUBKEY_ALGO_ECDH
+                   || *buffer == PUBKEY_ALGO_KYBER)
                   && !strcmp (app->app_local->keyattr[keyno].ecc.curve,
                               "Curve25519")))
             app->app_local->keyattr[keyno].ecc.flags |= ECC_FLAG_DJB_TWEAK;
+          if (*buffer == PUBKEY_ALGO_KYBER)
+            {
+              galgo = GCRY_PK_KEM;
+              nbits = KYBER_ATTR_MLKEM_NBITS;
+            }
           if (opt.verbose)
             log_printf
-              ("ECC, curve=%s%s\n", app->app_local->keyattr[keyno].ecc.curve,
+              ("%s, curve=%s%s\n",
+               *buffer == PUBKEY_ALGO_KYBER? "Kyber768+ECC" : "ECC",
+               app->app_local->keyattr[keyno].ecc.curve,
                !(app->app_local->keyattr[keyno].ecc.flags & ECC_FLAG_DJB_TWEAK)?
                "": keyno==1? " (djb-tweak)": " (eddsa)");
         }
